@@ -44,6 +44,7 @@ import {
   normalizeInteractionMode,
 } from '../lib/interaction-mode';
 import { normalizeWorkMode } from '../lib/multitask';
+import type { ModelChoice } from '../lib/session-model-choice';
 import type { WorkMode } from '../work-items';
 import {
   MEMORY_WRITE_TOOLS,
@@ -518,6 +519,11 @@ const showAlreadySent = () => showToast('这条消息已经发送过');
 
 export interface StreamingState {
   turnId?: string;
+  /**
+   * Totals of the model calls finished so far in this run, refreshed as each
+   * call ends (owner only): the run status bar's hit rate and speed.
+   */
+  usageProgress?: NonNullable<StreamEvent['usageProgress']>;
   /**
    * The input this stream answers: the `turn_id` of its final row. A warm
    * turn's `turnId` is the Runner's own, so only this pairs the two there.
@@ -1407,7 +1413,8 @@ interface ChatState {
     jid: string,
     name?: string,
     description?: string,
-    options?: { worktree?: boolean },
+    /** `model`: the session's model choice; absent or null follows the default. */
+    options?: { worktree?: boolean; model?: ModelChoice | null },
   ) => Promise<AgentInfo | null>;
   renameConversation: (
     jid: string,
@@ -2621,6 +2628,7 @@ function pushTrace(
     event.eventType === 'thinking_start' ||
     event.eventType === 'thinking_end' ||
     event.eventType === 'usage' ||
+    event.eventType === 'usage_progress' ||
     event.eventType === 'init' ||
     event.eventType === 'context_audit' ||
     // Debug rows are never shown; they only used up the trace's bound.
@@ -4110,6 +4118,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
 
+    if (event.eventType === 'usage_progress') {
+      const progress = event.usageProgress;
+      if (!progress) return;
+      set((s) => {
+        const prev = s.agentStreaming[agentId];
+        if (!prev || prev.interrupted) return s;
+        return {
+          agentStreaming: {
+            ...s.agentStreaming,
+            [agentId]: { ...prev, usageProgress: progress },
+          },
+        };
+      });
+      return;
+    }
+
     if (event.eventType === 'usage' && event.usage) {
       // Warm delivery IDs differ from presentation turn IDs. An old protocol
       // event may use only an exact turn match; never guess the latest reply.
@@ -4128,6 +4152,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         costUSD: usage.costUSD,
         durationMs: usage.durationMs,
         numTurns: usage.numTurns,
+        streamOutputTokens: usage.streamOutputTokens,
+        streamMs: usage.streamMs,
         modelUsage: usage.modelUsage,
       });
       let snapshotMessages: Message[] | undefined;
@@ -4781,7 +4807,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const data = await api.post<{ session?: AgentInfo; agent?: AgentInfo }>(
         `/api/groups/${encodeURIComponent(jid)}/sessions`,
-        { name, description, ...(options?.worktree ? { worktree: true } : {}) },
+        {
+          name,
+          description,
+          ...(options?.worktree ? { worktree: true } : {}),
+          // Only a picked connection is sent: the default is what a session
+          // created without one runs, and older servers know no such fields.
+          ...(options?.model
+            ? {
+                modelConfigId: options.model.modelConfigId,
+                model: options.model.model,
+                effort: options.model.effort,
+              }
+            : {}),
+        },
       );
       const created = data.session ?? data.agent;
       if (!created) throw new Error('创建会话失败');

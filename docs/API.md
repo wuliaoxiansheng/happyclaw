@@ -55,7 +55,24 @@ Public：
 - `POST /api/auth/setup`，仅用户表为空时可用；可带
   `deployment_mode: "multi_user" | "single_user_host"`，在创建管理员的 Home 工作区之前保存。
   只写入这一项，其他系统设置仍按环境变量生效；不带时什么也不存
-- `POST /api/auth/login`
+- `POST /api/auth/login`：开启了二次验证的账号密码正确时不下发会话，返回
+  `{ mfa_required: true, challenge }`
+- `POST /api/auth/login/2fa`：`{ challenge, code }`，`code` 为验证器的 6 位验证码或一个恢复码；
+  成功后下发会话。challenge 只在内存中，绑定用户，5 分钟过期，最多试 5 次，用过即作废；
+  失败返回 400（`code: MFA_INVALID`，过期或用尽为 `MFA_EXPIRED`），并与密码失败共用登录限流。
+  密码正确时只退还这一次计数、不清除用户名+IP 桶里已有的失败，第二步成功才清除，所以重新输入
+  密码不会重置验证码的猜测次数。challenge 绑定发出时的密码与二次验证设置：之后改了密码（本人、
+  管理员或 `reset:admin`）、关闭或重置二次验证（即使重新开启）、账号被停用（即使再启用）或删除，
+  都返回 `MFA_EXPIRED`。验证器密钥无法解密（加密密钥被替换）时返回 500
+  `MFA_SECRET_UNREADABLE`，不计失败、challenge 保留，可改用恢复码
+- `POST /api/auth/passkey/login/options`：无用户名登录（可发现凭据）的 WebAuthn 选项。每个客户端
+  （IPv4 地址或 IPv6 /64）最多保留 50 个未用的登录 challenge，超出时丢弃它自己最早的那个；
+  loopback 与未知地址分不出客户端，共用一个同样上限的名额（反向代理后要设 `TRUST_PROXY`）。
+  登录 challenge 与注册 challenge 分开存放，刷登录选项挤不掉进行中的注册
+- `POST /api/auth/passkey/login`：`{ response }`（`navigator.credentials.get` 的 JSON），成功即下发
+  会话，视同已过二次验证。challenge 过期、用过或不存在返回 400 `PASSKEY_EXPIRED`（重新取选项
+  再试）；凭据未登记、属于别的主机、`userHandle` 不是凭据所属用户、签名或用户验证不通过，以及
+  停用账号和访客，返回 400 `PASSKEY_INVALID`
 - `GET /api/auth/register/status`：单人宿主机模式下恒为关闭
 - `POST /api/auth/register`：单人宿主机模式下 403
 - `GET /api/auth/avatars/:filename`
@@ -65,12 +82,56 @@ Public：
 - `POST /api/auth/logout`
 - `GET /api/auth/me`：顶层带 `deploymentMode`（生效值）
 - `PUT /api/auth/profile`
-- `PUT /api/auth/password`
+- `PUT /api/auth/password`：当前密码错误返回 400 `CURRENT_PASSWORD_INCORRECT`，与登录共用限流
 - `GET /api/auth/sessions`
 - `DELETE /api/auth/sessions/:id`
 - `POST /api/auth/avatar`
+- `GET /api/auth/2fa`：`{ enabled, recovery_codes_remaining }`
+- `POST /api/auth/2fa/setup`：生成待确认的 TOTP 密钥（RFC 6238，SHA-1、6 位、30 秒），返回
+  `{ secret, otpauth_uri, qr_data_url }`；已开启时 409 `MFA_ALREADY_ENABLED`
+- `POST /api/auth/2fa/enable`：`{ password, code }`，当前密码和第一个验证码都对才开启，返回
+  `{ success, recovery_codes, sessions_revoked }`：10 个恢复码只此一次（库里只存逐条加盐的哈希），
+  同时注销该账号除当前会话外的全部会话（写进审计 `mfa_enabled` 的 `details`）
+- `POST /api/auth/2fa/disable`：`{ password, code }`，`code` 可以是恢复码；未开启时 409
+  `MFA_NOT_ENABLED`
+- `POST /api/auth/2fa/recovery-codes`：`{ code }`（只接受验证器验证码），重新生成恢复码
 
-`POST /api/auth/login` 的失败次数按三个桶计数，任一超限返回 429：用户名+IP
+改密码、二次验证和通行密钥的接口重新核对当前密码与验证码时（开启二次验证时的第一个验证码也算），
+先占用一次登录限流计数再校验，错误的密码和验证码与登录失败共用同一组桶（用户名小写 + 客户端 IP）；
+核对通过只退还这一次计数，不清除已有的失败，只有真正登录成功才清除。超限返回 429（带
+`Retry-After` 头）
+`{ code: "TOO_MANY_ATTEMPTS", retry_after_seconds }`。错误一律返回 400 而不是 401（Web 客户端
+把 401 当作登录失效），并带 `code`：请求体无效 `INVALID_REQUEST`、当前密码错误
+`CURRENT_PASSWORD_INCORRECT`、验证码错误 `MFA_INVALID`、需要验证码却没给 `MFA_REQUIRED`、
+验证器密钥无法解密 `MFA_SECRET_UNREADABLE`（500）。同一个 30 秒步长的验证码只接受一次。访客没有
+二次验证，这些接口不在访客放行清单里。
+
+通行密钥（WebAuthn，`src/passkeys.ts`、`src/routes/passkeys.ts`）：
+
+- `GET /api/auth/passkeys`：`{ passkeys: [{ id, name, rp_id, created_at, last_used_at }], rp_id,
+unavailable_reason, two_factor_enabled }`，`unavailable_reason` 说明当前页面地址为什么不能用通行
+  密钥，`two_factor_enabled` 为真时添加还要验证码
+- `POST /api/auth/passkeys/options`：`{ password, code? }`，先重新验证本人：当前密码，开了二次
+  验证时还要验证码（可以是恢复码），失败计入登录限流（见上文的错误码）；通过后返回注册选项
+  （要求可发现凭据与用户验证，attestation `none`，算法 EdDSA、ES256、RS256）。每人最多 20 个，
+  超出 409 `PASSKEY_LIMIT_REACHED`
+- `POST /api/auth/passkeys`：`{ response, name? }`，用上一步的 challenge 验证后保存，写审计
+  `passkey_added`；保存前再查一次上限（409 `PASSKEY_LIMIT_REACHED`）
+- `PATCH /api/auth/passkeys/:id`：`{ name }`，只能改自己的，否则 404
+- `POST /api/auth/passkeys/:id/delete`：`{ password }`，密码错误 400 `CURRENT_PASSWORD_INCORRECT`
+  并计入登录限流，写审计 `passkey_removed`
+
+没有配置的公网地址，仪式的 origin 取请求的 `Origin` 头，只在它与 `Host` 同源、是 localhost
+（`CORS_ALLOW_LOCALHOST=false` 时除外）或列在 `CORS_ALLOWED_ORIGINS`（`*` 不算）时接受，且必须
+是 HTTPS（localhost 可用 HTTP）；否则 400，`code` 为 `PASSKEY_NO_ORIGIN`、`PASSKEY_INSECURE` 或
+`PASSKEY_NOT_ALLOWED`。RP ID 是该 origin 的主机名，必须是域名：IP 地址（含 `127.0.0.1` 与 IPv6
+地址）返回 400 `PASSKEY_IP_HOST`。RP ID 随凭据保存，登录时只接受同一 RP ID 的凭据。challenge
+存在内存里，绑定用途、用户、origin 和 RP ID，5 分钟过期，只能用一次。改密码和管理员重置二次验证
+都不删除通行密钥，撤销用 `DELETE /api/admin/users/:id/passkeys`；删除用户时一并删除。访客没有
+通行密钥：管理接口返回 403，访客的凭据不能登录。
+
+`POST /api/auth/login` 的失败次数按三个桶计数，任一超限返回 429（与 `/login/2fa` 及上面的复核
+接口同形：`{ error, code: "TOO_MANY_ATTEMPTS", retry_after_seconds }`，带 `Retry-After` 头）：用户名+IP
 （`maxLoginAttempts`/`loginLockoutMinutes`）、用户名（4 倍/1 小时）、客户端 IP
 （6 倍/同一窗口，IPv6 按 /64 合并；loopback 与未知地址不计）。客户端 IP 取自
 `getClientIp`，部署在反向代理后需设置 `TRUST_PROXY=true`。用户名超过 64 字符直接按无效凭据返回 401。
@@ -126,6 +187,7 @@ active 的 admin 可以为自己创建只读访客（`role=guest`），并授权
 - `POST /api/groups/:jid/interrupt`
 - `POST /api/groups/:jid/reset-session`
 - `GET|PUT /api/groups/:jid/model-selection`，聊天输入框的会话级模型与推理档位选择
+- `GET /api/groups/:jid/model-options`，还没有会话时可选的模型（新建会话、自动化表单）
 - `GET /api/groups/:jid/context-usage`，会话当前的上下文占用（输入框旁的圆环）
 - `POST /api/groups/:jid/clear-history`，重建工作区内容：永久清除聊天、
   Runtime Session、工作区目录（工作区根目录下记录的目录，否则 `data/groups/{folder}`）、
@@ -170,10 +232,14 @@ PUT 的 `modelConfigId` 为 `null` 时恢复默认。会话选择的（配置, �
 绑定；切换后该会话的暖 Runner 在当前轮次结束后退出，下一条消息使用新选择。
 
 每个配置都可以在配置内选择具体模型。选项带 `usable`（有凭据才可选）；ChatGPT 订阅以外
-的选项带 `models[]`：`id`、`efforts`（可选档位，空数组表示不能选）、`defaultEffort`
+的选项带 `models[]`：`id`、`displayName`（上游列表给的名称，没有为 `null`）、
+`efforts`（已知支持的档位）、`defaultEffort`
 （不选档位时运行的档位：智能体显式档位且该模型支持时用它，否则模型默认档位，没有则
 `null`）、`contextWindow`（未知为 `null`）、`effortsSource`（`declared` 连接里声明、
-`registry` 能力表、`family` 同系列推断、`none`）。全部模型都会列出。直通中转没有默认
+`registry` 能力表、`family` 同系列推断、`none` 未知）、`maxOutputTokens`、`vendor`、
+`upstreamMissingSince`（没有为 `null`）。`efforts` 为空且 `effortsSource` 为 `declared`
+表示声明不支持档位，不能选；`effortsSource` 为 `none` 表示档位未知，五个档位都可以选，
+按所选原样下发（Web 标「未验证」）。全部模型都会列出。直通中转没有默认
 模型时 `model` 为空字符串。
 
 ChatGPT 订阅配置（`kind: "codex"`）不带 `models`，而是带 `codex`，并且还能选择推理
@@ -191,12 +257,16 @@ Agent 显式档位优先，其次是配置档位，按模型目录钳制）、`s
 PUT 可以携带 `model`、`effort`，请求整体替换该会话的选择：只写 `modelConfigId`
 会清掉之前的模型和档位，换配置也不会继承旧配置的模型。`model` 最长 200 个字符，
 必须在所选配置的模型列表内，ChatGPT 订阅则必须在该账号当前目录内；`effort` 必须在
-（所选或配置默认的）模型的 `efforts` 内，否则 ChatGPT 以外返回 `EFFORT_NOT_SUPPORTED`；
+（所选或配置默认的）模型的 `efforts` 内（档位未知的模型接受任何档位，声明不支持档位的
+模型不接受），否则 ChatGPT 以外返回 `EFFORT_NOT_SUPPORTED`；
 两者都要同时给出 `modelConfigId`。否则返回 400 与 `code`：
 `MODEL_NOT_IN_CONNECTION`、`EFFORT_NOT_SUPPORTED`、`MODEL_UNAVAILABLE`、
-`EFFORT_UNSUPPORTED`、`EFFORT_RESTRICTED`、`MODEL_CONFIG_REQUIRED`。推理等级按会话
-档位 → 智能体显式档位 → 模型默认档位解析，只取所运行模型支持的档位，不支持档位的
-模型不写 `CLAUDE_CODE_EFFORT_LEVEL`；没有默认 `max`。会话档位写入
+`EFFORT_UNSUPPORTED`、`EFFORT_RESTRICTED`、`MODEL_CONFIG_REQUIRED`、
+`MODEL_CONFIG_NO_CREDENTIALS`（配置缺少凭据）；配置不存在时 404
+`MODEL_CONFIG_NOT_FOUND`。推理等级按会话
+档位 → 智能体显式档位 → 模型默认档位解析，只取所运行模型支持的档位；档位未知的模型取
+第一个合法的档位原样下发，都没有就不传；声明不支持档位的模型不传档位，同时声明不推理
+（`thinks: false`）时本轮关闭思考；不传时不写 `CLAUDE_CODE_EFFORT_LEVEL`；没有默认 `max`。会话档位写入
 `CLAUDE_CODE_EFFORT_LEVEL`（Claude Code 让它优先于 Runner 为智能体传的 SDK `effort`），
 不改动交给 Runner 的智能体配置。ChatGPT 以外只改档位时退出暖 Runner（下一条消息
 重启），但保留 SDK 会话。高于 `max` 的档位（目前是
@@ -204,6 +274,13 @@ PUT 可以携带 `model`、`effort`，请求整体替换该会话的选择：只
 `EFFORT_RESTRICTED`，Runner 启动时若选择者已失去该权限则回到默认档；放宽只需改
 `CODEX_SESSION_EFFORT_CEILING`。响应附带 `drained`（被退出的暖 Runner 数）与
 `liveUpdated`（被就地改档的存活网关授权数）。
+
+`model-options` 不需要会话，返回 `{ default, options }`，与 `model-selection` 响应里
+的同名字段相同；访问检查同 `model-selection` 的 GET。
+
+由一个会话派生出的会话从它的选择开始：多任务派发的 Worker 复制派出会话当时的选择，
+团队模式的路由会话复制群绑定会话的选择，执行会话复制路由会话的选择。复制的是记录本身
+（含选择者），之后各自独立；启动时照常校验，失效则回到默认。
 
 `context-usage` 以 `agentId` 查询参数区分 Runtime Session，访问检查同
 `model-selection` 的 GET，返回
@@ -222,7 +299,8 @@ Runner 启动时，选中的模型取代配置的默认模型成为 `ANTHROPIC_M
 环境由 `buildConnectionModelEnv` 按本轮模型生成：上下文长度大于 200K 时模型名加 `[1m]`
 （Claude Code 的开关，请求前剥掉，只把上下文上限抬到 1M），小于 1M 且不等于 200K 时
 写 `CLAUDE_CODE_AUTO_COMPACT_WINDOW` 压回实际长度，未知时两者都不写；opus/sonnet/haiku
-档与 `CLAUDE_CODE_SUBAGENT_MODEL` 取连接的 `roles`，未设置时跟随本轮模型。官方连接只在
+档与 `CLAUDE_CODE_SUBAGENT_MODEL` 取连接的 `roles`，未设置时跟随本轮模型（智能体设置了
+默认子代理模型时以它为准，见 Agent Profile 的 `runtime_policy.subagents`）。官方连接只在
 模型条目声明了大于 200K 的上下文时加 `[1m]`（可能按长上下文计费）。已选模型被移出列表
 后，按配置默认模型运行并记录告警，不让本轮失败。
 
@@ -716,6 +794,10 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 
 - `POST /api/groups/:jid/sessions`（及 `/agents`）只接受工作区 `web:*` JID；IM 聊天
   JID 返回 400，IM 聊天应绑定到 Session 而不是在其下创建 Session。
+- 请求体可带 `modelConfigId`、`model`、`effort`，新会话从这个模型选择开始，规则与
+  `PUT model-selection` 相同（请求者是选择者，Host 工作区要求 Host 权限）。不合法时
+  返回 400 与 `code`（同 `model-selection`，配置不存在也是 400 `MODEL_CONFIG_NOT_FOUND`；
+  字段类型不对为 `INVALID_MODEL_CHOICE`），不创建会话，也不建 worktree；不带时跟随默认。
 - 请求体可带 `worktree: true`：宿主机模式、工作目录是有提交的 git 仓库时，宿主在
   `data/worktrees/{folder}/{sessionId}` 以当前 HEAD 新建分支 `happyclaw/<短 ID>` 的
   worktree，该会话此后每次运行都以它为工作目录（工作区在仓库子目录时进入同一子目录）。
@@ -813,6 +895,32 @@ hook）。HappyClaw 本身不访问网络，但 LFS 或 partial clone 仓库在 
 每个 profile 的 `runtime_policy.skills.host` 都是显式值（schema v84 起），宿主机
 Skills 不再随有效上下文来源隐式继承。
 
+`runtime_policy.subagents`（可选，整体保存，`null` 清除）是智能体的子代理设置：
+`model`（默认子代理模型）、`max_concurrent`（1–20，写成
+`CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`，未设置时不写，沿用 Claude Code 自己的上限；达到
+上限后 Claude Code 拒绝再派出子代理）、`definitions`（最多 20 个自定义子代理，每个有
+`name`、`description`、`prompt`、`tools`（`null` 为全部）、`model`、`effort`，经 SDK
+`options.agents` 注入）。名称为 2–48 位小写字母、数字或连字符，不能与内置子代理重名。
+`tools` 的每一项是一条工具规则：工具名，可带括号里的参数（如 `Bash(git log:*)`），不能含
+逗号或换行，否则 400；`CronCreate` 等 Runner 默认禁用的会话级工具运行时不提供。去掉这些
+工具后一个不剩（含 `tools: []`）的子代理在创建、导入、复制，以及 PATCH 带
+`runtime_policy.subagents` 时返回 400 与 `code: SUBAGENT_NO_AVAILABLE_TOOLS`、`subagents`
+（这些子代理的名称）；此前已保存的这类子代理运行时不注入并记告警。子代理与
+主 Agent 在同一个 Claude Code 进程里运行，只能用智能体所绑连接里的模型：创建时，以及
+PATCH 带 `runtime_policy.subagents` 或 `model_config_id` 时逐一校验，不在其中、智能体没有
+绑定连接，或连接是 ChatGPT 订阅时返回 400 与 `code: SUBAGENT_MODEL_NOT_IN_CONNECTION`；
+连接后来移除了某个模型时，只改名称、提示词等其他字段不受影响。`duplicate` 清掉连接已不
+提供的模型名；导出带 `definitions`（不含 `model`）与 `max_concurrent`，不带模型名，导入时
+清掉文件里的模型名。运行时，会话手选了别的连接或该模型已被移出列表（记告警），这些模型名
+不生效：默认子代理模型回到连接的 `roles.subagent`（官方连接不写，由 Claude Code 决定），
+定义改为继承。推理等级与主模型规则相同：声明不支持的不传，未知的原样传。自定义子代理和
+默认子代理模型声明的最大输出参与 `CLAUDE_CODE_MAX_OUTPUT_TOKENS` 的派生。团队路由会话
+不注入自定义子代理。CLI 里定义的 `model` 优先于 `CLAUDE_CODE_SUBAGENT_MODEL`。改动随
+`runtime_policy` 一起停相关 Runner；只有自定义子代理的改动开新 SDK 会话，只改上限或默认
+子代理模型保留会话。`effective-capabilities` 的 `preview.subagents` 给出一次未手选模型的
+运行实际得到的上限、默认子代理模型及其来源（`agent`、`connection`、`turn`、`claude_code`，
+没有连接时为 `null`）和每个自定义子代理的工具、模型与推理等级；没有子代理设置时为 `null`。
+
 `duplicate` 新建「<名称> 副本」（重名时为「副本 2」「副本 3」…），复制四段 Prompt、
 `prompt_mode`、`runtime_policy`、模型绑定、头像 Emoji/背景色与上传的头像文件（复制为
 新文件），不复制工作区和渠道挂载；内置 HappyClaw 返回 400。校验与创建相同；非
@@ -826,8 +934,9 @@ Runner 停止期间，用一个事务把该智能体的全部工作区迁到目�
 
 `export` 返回 `{format: "happyclaw-agent", version: 1, exported_at, agent}`，`agent`
 含名称、头像 Emoji/背景色、四段 Prompt、`prompt_mode` 与 `runtime_policy`；Skills 用
-目录名、MCP 用 `system:`/`user:` 前缀名引用，不含模型配置、上传头像、宿主机路径或
-凭据。`import` 接受 `{data, name?, drop_missing?, confirm_host_grants?}`：格式或
+目录名、MCP 用 `system:`/`user:` 前缀名引用；有自定义子代理或上限时带
+`runtime_policy.subagents`（`max_concurrent` 与不含 `model` 的 `definitions`）。不含模型
+配置（子代理模型名也不含）、上传头像、宿主机路径或凭据。`import` 接受 `{data, name?, drop_missing?, confirm_host_grants?}`：格式或
 版本不对返回 400
 （`INVALID_AGENT_EXPORT`、`UNSUPPORTED_AGENT_EXPORT_VERSION`）；引用了本账号没有的
 Skills/MCP 时返回 409 `AGENT_IMPORT_MISSING_REFERENCES` 与 `missing`，带
@@ -966,19 +1075,35 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
 - `GET /api/config/claude`
 - `GET|POST /api/config/claude/providers`；设置页只添加和维护连接，没有全局默认、
   启用开关和自动池，选哪个模型属于智能体和会话。公开 Provider 带 `models`
-  （`{ id, contextWindow?, efforts?, defaultEffort? }[]`：`id` 是上游原名，从不带
-  `[1m]`；连接自己的模型 `anthropicModel` 总在其中；ChatGPT 订阅为 `[]`，模型取自
-  其目录）、`roles`（`{ subagent?, smallFast?, opus?, sonnet? }`，各自是本连接的一个
-  模型，未设置时跟随本轮模型）、`presetId`（起步的厂商预设，只在地址仍是该预设的地址
-  时保留，否则为 `null`）和 `lastTest`（最近一次测试
+  （条目字段为 `id`、`displayName?`、`contextWindow?`、`efforts?`、`defaultEffort?`、
+  `thinks?`、`maxOutputTokens?`、`vendor?`、`upstreamMissingSince?`：`id` 是上游原名，从不带
+  `[1m]`，也从不是 magpie 的发现别名 `anthropic/magpie-<数字>`；`efforts` 缺省表示
+  档位未知，`[]` 表示不传档位；`thinks` 是上游声明的是否推理（`true`、`false` 或缺省），
+  只有 `efforts: []` 且 `thinks: false` 时启动关闭思考；
+  `displayName`、`maxOutputTokens`、`vendor` 取自上游模型列表；`upstreamMissingSince`
+  是目录同步发现上游已不提供该模型的时间；连接自己的模型 `anthropicModel` 总在其中；
+  ChatGPT 订阅为 `[]`，模型取自其目录）、`roles`
+  （`{ subagent?, smallFast?, opus?, sonnet? }`，各自是本连接的一个模型，未设置时跟随
+  本轮模型）、`presetId`（起步的厂商
+  预设，只在地址仍是该预设的地址时保留，否则为 `null`；地址可编辑的网关预设（magpie）
+  改地址后保留）、`lastTest`（最近一次测试
   `{ ok, code, status, model, latencyMs, at }`，未测过为 `null`；端点、认证方式、
-  凭据、`ANTHROPIC_CUSTOM_HEADERS` 或轻量后台模型变更后清空）。
-  创建请求可带 `models`、`roles`（指向不在列表里的模型时丢弃）、`presetId`（未知预设
-  400），`models` 不含 `anthropicModel` 时把它加在最前，超过 100 个模型返回 400；模型名
-  不能含空白，带 `[1m]` 的旧写法按 1M 上下文读入。`customEnv` 只注入非空值，新连接由
+  凭据、`ANTHROPIC_CUSTOM_HEADERS` 或轻量后台模型变更后清空）、`gateway`
+  （`'magpie' | null`，见下）、`toolSearch`（`'on' | 'off' | 'default'`）、
+  `toolSearchEnabled`（启动是否开启 Claude Code 的工具搜索：`default` 对 magpie 为开，
+  其余为关）和 `catalog`（只对 magpie 连接非空：
+  `{ autoAdd, syncedAt, error, newModels }`）。
+  创建请求可带 `models`（条目同上，`upstreamMissingSince` 除外）、`roles`（指向不在列表里的模型时丢弃）、`presetId`（未知预设
+  400）、`gateway: 'magpie'`（创建前的模型发现识别出 magpie 时由 Web 带上）、
+  `toolSearch` 和 `catalogAutoAdd`，`models` 不含 `anthropicModel` 时把它加在最前，超过 100 个模型返回 400；模型名
+  不能含空白，带 `[1m]` 的旧写法按 1M 上下文读入，magpie 发现别名丢弃。从 magpie 预设创建且未指定
+  `webFetchPreflightPolicy` 时为 `skip`。magpie 连接没有任何模型时，创建和改动模型列表或
+  默认模型的 PATCH 返回 400 `{ error, code: 'MAGPIE_MODELS_REQUIRED' }`（其他字段的 PATCH
+  照常，检测出 magpie 的无模型直通中转仍能改名等）。`customEnv` 只注入非空值，新连接由
   Web 预填 `API_TIMEOUT_MS`、`CLAUDE_CODE_NO_FLICKER`、`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`；
   含 `CONNECTION_MODEL_ENV_KEYS` 里的键（模型、各档、子代理、压缩窗口、推理等级）返回
-  400 `{ error, code: 'RESERVED_ENV_KEY' }`。旧连接的这些键在读取时一次性迁移为
+  400 `{ error, code: 'RESERVED_ENV_KEY' }`；`CLAUDE_CODE_MAX_OUTPUT_TOKENS` 可以写，
+  必须是正整数，写了就取代按模型声明推导的值。旧连接的这些键在读取时一次性迁移为
   `roles`、上下文长度和默认档位。`enabled`、`weight` 被忽略。
   每种类型创建时都必须带凭据，否则 400 `{ error: '新建模型配置需要凭据' }`。
   可用 `claudeCredentialInput` 提交官方
@@ -993,12 +1118,21 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   按新值处理，SDK 会话保留；与端点等字段一起修改时按下述规则停 Runner。
 - `PATCH|DELETE /api/config/claude/providers/:id`，第三方 Provider 的 PATCH
   可同时携带 `anthropicAuthToken` / `clearAnthropicAuthToken`，与其他字段在同一
-  请求内提交；删除 ChatGPT 订阅型 Provider 后在后台尽力吊销其 refresh token，
-  吊销结果不影响响应。PATCH 的 `models` 是完整的新列表（未列出的即移除），
+  请求内提交；连接仍被智能体绑定或被自动化选为模型时 DELETE 返回 400（「仍被 N 个
+  智能体使用，请先重新分配」「仍被 N 个自动化使用，请先修改」，暂停和已完成的自动化也算）；
+  删除 ChatGPT 订阅型 Provider 后在后台尽力吊销其 refresh token，
+  吊销结果不影响响应。PATCH 的 `models` 是完整的新列表（未列出的即移除；条目省略的
+  `displayName`、`maxOutputTokens`、`vendor`、`thinks`、`upstreamMissingSince` 沿用
+  已保存的值；从 `catalog.newModels` 加入的模型随即移出 `newModels`），
   `presetId: null` 清除预设，`anthropicAuthMode: null` 清除认证方式、回到按令牌
-  推断（测试时也重新尝试两种方式）；改名称、预设、模型的上下文长度或档位、`roles`
-  或新增模型时不停 Runner、不清会话，在下次启动 Runner 时生效；端点、凭据、认证方式（含清除）、环境变量、默认模型变更或移除模型时停
-  Runner；改 `anthropicModel` 仍按协议字段处理，未带
+  推断（测试时也重新尝试两种方式），`toolSearch`（`default` 回到按网关的默认）、
+  `catalogAutoAdd` 改工具搜索与新模型自动加入；地址变更后清除检测到的网关标记，下次
+  检测重新识别；改名称、预设、模型的上下文长度或档位、`roles`
+  或新增模型时不停 Runner、不清会话，在下次启动 Runner 时生效；工具搜索的生效值变化时
+  与 `webFetchPreflightPolicy` 一样，使用该连接的 Runner 在本轮结束后退出；端点、凭据、认证方式（含清除）、环境变量、默认模型变更或移除模型时停
+  Runner；只改端点时会话保留各自的 SDK 会话（新端点拒绝旧的 thinking 签名时，Claude Code
+  剥掉 thinking 块重发），凭据、认证方式、环境变量变更时使用该连接的会话下一轮开新的 SDK
+  会话；改 `anthropicModel` 仍按协议字段处理，未带
   `models` 时旧默认模型保留在列表中（列表已满 100 个时返回 400）；只改默认模型时
   只清除跑在旧默认模型上或没有记录模型的会话，选了该连接其他模型的会话保留，只改
   上下文长度不清会话。移除仍被智能体使用的模型返回 409
@@ -1031,19 +1165,44 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   正是已保存的连接（草稿未改端点、凭据、认证方式或环境变量）时，`record` 存为该
   连接的 `lastTest`（审计 `test_provider`，不停 Runner、不清会话）；没有认证方式
   的旧连接同时记下端点接受的方式，与原先推断的不同时只排空该连接的 Runner。
-  与 `discover-models` 共用每用户每分钟 10 次的限额，超出返回 429
+  与 `discover-models` 共用每用户每分钟 10 次的限额，超出返回 429；magpie 连接（预设或已标记）
+  没有模型可测时返回 400 `{ error, code: 'MAGPIE_MODELS_REQUIRED' }`，不向 magpie 发裸 Claude 模型名
 - `POST /api/config/claude/providers/discover-models`，获取连接的模型列表，
   请求体同上（不含 `anthropicModel`；`customEnv` 只用于草稿，其
   `ANTHROPIC_CUSTOM_HEADERS` 随请求发送，已保存的连接用自己的环境变量）。第三方端点读
   `modelsUrlFor(地址, 预设)`（自定义地址恰好匹配一个预设时用该预设的列表地址），
   认证方式回退同测试；官方 API Key 读 `https://api.anthropic.com/v1/models`；
-  Claude 订阅不发请求，返回内置别名；ChatGPT 订阅返回其模型目录。成功为
-  `{ ok: true, models, source, authMode? }`，`models` 为
-  `{ id, name?, contextWindow?, efforts?, defaultEffort? }[]`（档位取自上游声明的
-  `supported_reasoning_levels`、`supported_efforts` 等字段，`minimal`/`ultra` 丢弃），`source` 为 `endpoint`、`builtin` 或
+  Claude 订阅不发请求，返回内置别名；ChatGPT 订阅返回其模型目录。请求带
+  `anthropic-version` 和打包的 Claude Code 版本的 User-Agent
+  （`claude-cli/<版本> (external, sdk-ts)`，测试连接同样）；列表带 `magpie_label` 且出现
+  `anthropic/magpie-<数字>` 别名时，换用 HappyClaw 自己的 User-Agent
+  （`HappyClaw/<版本>`）重取一次，用重取的结果；重取失败或仍带别名时整次失败（第二次请求的
+  错误分类，或 `UNKNOWN`），不返回残缺列表，任何情况下都不返回别名。成功为
+  `{ ok: true, models, source, authMode?, gateway }`，`models` 的条目字段为 `id`、
+  `name?`、`contextWindow?`、`efforts?`、`defaultEffort?`、`thinks?`、
+  `maxOutputTokens?`、`vendor?`、`magpieLabel?`（档位取自上游声明的 `supported_reasoning_levels`、
+  `reasoning_levels`、`supported_efforts` 等字段，`minimal`/`ultra` 丢弃，空数组表示
+  不支持档位；`thinks` 取自布尔值 `reasoning`；最大输出取自 `max_output_tokens`、
+  `max_completion_tokens`、`top_provider.max_completion_tokens` 等；`vendor` 取自
+  magpie 标签里模型名之后的部分，否则 `magpie_by` 或 `owned_by`），`gateway` 在列表带
+  `magpie_label` 时为 `'magpie'`，否则为 `null`；带 `providerId` 且草稿未改连接时，
+  成功的列表把该连接标记为 magpie（如是）并记为已检测。`source` 为 `endpoint`、`builtin` 或
   `catalog`；失败仍为 200
   `{ ok: false, code, status, message }`：列表地址 404 为 `ENDPOINT_NOT_FOUND`，
   返回内容不是模型列表为 `UNKNOWN`
+- `POST /api/config/claude/providers/:id/catalog/sync`，打开连接详情时调用。未检测过的
+  第三方连接读一次模型列表，带 `magpie_label` 就标记为 magpie；magpie 连接同步目录：
+  已有模型的显示名、最大输出、供应商总是更新，上下文长度和档位只在当前值为空或等于上次
+  同步写入的值时更新（从未同步过、档位是添加向导为未知模型填满的全部五档时也更新）；上游不再
+  提供的模型记下时间、不删除，重新出现时清除；第一次同步之后
+  上游新出现的模型在 `catalogAutoAdd` 开启时加入列表（受 100 个上限约束，放不下的留在
+  `newModels`），否则记入 `newModels` 等管理员挑选。只改模型元数据，不停 Runner、不清会话。
+  响应 `{ provider, result }`，`result` 为
+  `{ ok: true, gateway, added, newModels, missing, skipped? }`（`skipped: 'recent'` 表示 60 秒内刚同步过，`'checked'` 表示已
+  检测过且不是 magpie，均未请求上游）或 `{ ok: false, code, message }`；官方与 ChatGPT
+  订阅连接返回 400 `{ code: 'CATALOG_UNSUPPORTED' }`。需要请求上游时与测试共用每分钟限额。
+  宿主另有定时同步：启动 2 分钟后开始，每 15 分钟检查一次，magpie 连接每 6 小时同步，
+  其余第三方连接只检测一次；失败按 15 分钟起翻倍、最长 24 小时退避
 - `GET /api/config/claude/providers/:id/impact`，返回
   `{ activeRunners, stoppedRunners }`：正在使用该连接的 Runner 数，以及修改其
   协议字段（端点、密钥、认证方式、默认模型、环境变量）时实际会停掉的 Runner 数
@@ -1057,7 +1216,12 @@ Provider（模型连接：一份凭据和一个端点，提供一组模型）：
   `activeLimit`、`rateLimitReachedType` 与 `limits[]`；每个限额族含
   `limitId`、`limitName`、`primary`/`secondary` 窗口（`usedPercent` 0–100、
   `windowMinutes`、`resetsAt` epoch 秒）和 `credits`（`hasCredits`、
-  `unlimited`、`balance`），服务重启后为空
+  `unlimited`、`balance`），服务重启后为空；magpie 连接读
+  `GET <地址>/v1/magpie/quotas`（连接自己的密钥与认证方式），返回
+  `{ kind: 'magpie_quotas', accounts, fetchedAt, error }`：`accounts` 为
+  `{ provider, name, kind, plan, user, windows, readAt, error }[]`，每个窗口为
+  `{ name, used, remaining, resetsAt, unlimited }`（`remaining` 为剩余百分比），读取失败时 `accounts`
+  为空、`error` 为原因
 - `POST /api/config/claude/apply`
 - `POST /api/config/claude/oauth/start`，可选 `targetProviderId`（必须是已有的
   官方 Provider）与 `profile`（`full` 默认，或 `setup_token`）；流程绑定发起用户
@@ -1175,6 +1339,20 @@ Legacy 渠道 facade 位于 `/api/config/user-im/*`，涵盖飞书、Telegram、
 管理员。PATCH 必须带 `expectedRevision`，过期返回 409。草稿校验、Cron 语法和权限
 由 `src/automation-service.ts` 统一处理，REST 与 Agent 工具返回同样的中文错误。
 状态变化通过 WS `automation_changed` / `automation_run_updated` 只推给所有者。
+
+自动化带 `model`：`{ modelConfigId, model, effort }` 或 `null`（运行会话用自己的默认），
+访客看到的总是 `null`。创建、PATCH 可以设置它（PATCH 不带时不变，`null` 清除），只对
+「每次新建」和「持续会话」的 Agent 自动化有效：绑定已有会话时 400
+`automation_model_bound_session`（改成绑定已有会话也要同时清除它），脚本 400
+`automation_model_script`。选择按 `model-selection` 的规则校验，选择者是自动化的创建者，
+不合法时 400 与同样的 `code`（配置不存在也是 400 `MODEL_CONFIG_NOT_FOUND`）。模型只给
+自动化自己建的会话：持续会话接上的是已有会话（`targetSessionJid` 指向别的会话，或从绑定已有
+会话改过来）时同样 400 `automation_model_bound_session`。每次新建的运行会话创建时就是这个
+选择；持续会话每次运行前，会话的选择与它不同时改成它（暖 Runner 在本轮结束后退出）；所选连接已不存在或没有凭据时
+不写入，这次运行按会话的默认运行并记一条 warn。PATCH
+把模型清除时，自动化自己的持续会话若仍是它给的选择，回到默认。没有设置时不改动任何会话的
+选择。选择者已停用或不存在时按没有任何权限校验。Agent 的 `automation_*` 工具不能设置或
+修改它。
 
 旧的 `/api/tasks*` 全部返回 410，提示改用 `/api/automations`。
 
@@ -1482,9 +1660,16 @@ Web 和 Runtime 不再把它们当作第二个可写真相源。
 管理：
 
 - `GET|POST /api/admin/users`
-- `PATCH|DELETE /api/admin/users/:id`
+- `PATCH|DELETE /api/admin/users/:id`：改自己的密码（`password` 且目标是自己）要同时给
+  `current_password`，错误或缺失返回 400 `CURRENT_PASSWORD_INCORRECT` 并计入登录限流；停用或删除
+  会作废该用户待用的二次验证登录 challenge
 - `POST /api/admin/users/:id/restore`
 - `DELETE /api/admin/users/:id/sessions`
+- `DELETE /api/admin/users/:id/2fa`：清除他人的二次验证与恢复码（丢失验证器时的恢复路径，不动通行密钥），
+  写审计 `mfa_reset`；不能用于自己。用户列表的每行带 `two_factor_enabled` 和 `passkey_count`
+- `DELETE /api/admin/users/:id/passkeys`：删除他人的全部通行密钥并作废其进行中的注册 challenge，
+  返回 `{ success, removed }`，
+  有删除时写审计 `passkeys_revoked`；权限与重置二次验证相同，不能用于自己（自己的在设置里删）
 - `GET /api/admin/permission-templates`
 - `GET|POST /api/admin/invites`
 - `DELETE /api/admin/invites/:code`

@@ -73,7 +73,10 @@ import {
   parseTranscript,
   transcriptSinceLastCompaction,
 } from './session-history.js';
-import { StreamEventProcessor } from './stream-processor.js';
+import {
+  isHookToolProgress,
+  StreamEventProcessor,
+} from './stream-processor.js';
 import {
   ActiveTurnStopper,
   consumeInterruptSentinel,
@@ -131,12 +134,24 @@ import {
 } from './claude-runtime-env.js';
 import { pinBoundProviderSettings } from './provider-env-pin.js';
 import { webFetchPreflightSettings } from './web-fetch-preflight.js';
+import { defaultToolSearchEnv, pinToolSearch } from './tool-search.js';
+import { pinMaxOutputTokens } from './max-output-pin.js';
+import {
+  pinSubagentConcurrency,
+  sdkSubagentDefinitions,
+  subagentConcurrencyEnv,
+} from './subagent-launch.js';
+import {
+  assistantMessageText,
+  isContextOverflowText,
+  providerErrorText,
+} from './provider-error-text.js';
 import {
   resolveClaudeProviderRuntime,
   resolveClaudeQueryModelRuntime,
   resolveProviderReportedModelTier,
 } from './provider-runtime.js';
-import { resolveRunSdkEffort } from './agent-effort.js';
+import { resolveRunSdkEffort, resolveRunSdkThinking } from './agent-effort.js';
 import {
   resolveAssistantErrorAttemptBoundary,
   decideProviderLimitAction,
@@ -167,6 +182,7 @@ import {
 import {
   AssistantUsageCollector,
   type AssistantUsageBatch,
+  type UsageFlushBoundary,
 } from './assistant-usage.js';
 import { createTranscriptUsageLoader } from './transcript-usage.js';
 import {
@@ -199,6 +215,8 @@ import {
 } from './agent-turn-contract.js';
 import { prepareMessageStreamText } from './message-stream-text.js';
 import {
+  BackgroundHoldKeepalive,
+  backgroundHoldKeepaliveIntervalMs,
   BackgroundProtocolDebtWatchdog,
   DurableInputTurnCompletion,
   isMergedBackgroundCompletionPlaceholder,
@@ -947,6 +965,9 @@ const SDK_COMPACTION_RESPONSE_TIMEOUT_MS = 10 * 60_000;
 const SDK_PROVIDER_FAILURE_EXIT_GRACE_MS = 250;
 const BACKGROUND_PROTOCOL_DEBT_TIMEOUT_MS = 15_000;
 const BACKGROUND_PROTOCOL_FAILURE_EXIT_GRACE_MS = 1_000;
+// See BackgroundHoldKeepalive. The host's stuck recovery defers a held result
+// for the same bound (BACKGROUND_HOLD_MAX_MS in src/stuck-runner-recovery.ts).
+const BACKGROUND_HOLD_KEEPALIVE_MAX_MS = 2 * 60 * 60_000;
 
 function writeOutput(output: ContainerOutput): void {
   let correlatedOutput: ContainerOutput = activeOutputInputTurnId
@@ -1022,17 +1043,18 @@ function resolveAgentBuilderEnabled(input: ContainerInput): boolean {
 }
 
 /**
- * 检测是否为上下文溢出错误
+ * A result that reports a failure rather than answering: the SDK flags it,
+ * or Claude Code wrote its own error text (`API Error: …`, `Prompt is too
+ * long …`). A normal answer may quote an upstream's overflow wording.
  */
-function isContextOverflowError(msg: string): boolean {
-  const patterns: RegExp[] = [
-    /prompt is too long/i,
-    /maximum context length/i,
-    /context.*too large/i,
-    /exceeds.*token limit/i,
-    /context window.*exceeded/i,
-  ];
-  return patterns.some((pattern) => pattern.test(msg));
+function isErrorShapedResult(
+  resultMsg: Record<string, unknown>,
+  textResult: string,
+): boolean {
+  return (
+    resultMsg.is_error === true ||
+    /^\s*(?:API Error\b|Prompt is too long\b)/i.test(textResult)
+  );
 }
 
 /**
@@ -2086,6 +2108,8 @@ async function runQueryAttempt(
     failureNotice?: string;
     rateLimitScope?: 'account' | 'model';
     livenessTimeout?: boolean;
+    /** What the upstream itself said, when the SDK passed it on. */
+    errorText?: string | null;
   }): void => {
     const {
       error,
@@ -2094,9 +2118,11 @@ async function runQueryAttempt(
       failureNotice,
       rateLimitScope = 'account',
       livenessTimeout = false,
+      errorText,
     } = options;
     if (providerFailurePublished) return;
     providerFailurePublished = true;
+    const upstreamText = providerErrorText(errorText);
     // Produce the exact receipt candidates for a terminal host projection.
     // The host ACKs them only when no healthy provider remains; otherwise its
     // durable IPC recovery rewinds the input for failover replay.
@@ -2112,6 +2138,7 @@ async function runQueryAttempt(
         ? { providerRateLimitResetsAt: rateLimitResetsAt }
         : {}),
       ...(failureNotice ? { providerFailureNotice: failureNotice } : {}),
+      ...(upstreamText ? { providerErrorText: upstreamText } : {}),
       providerRateLimitScope: rateLimitScope,
       providerRateLimitModel: resolveProviderReportedModelTier(
         CLAUDE_PROVIDER_RUNTIME,
@@ -2255,7 +2282,10 @@ async function runQueryAttempt(
       ? readUsageBaseline(resolveTranscriptDir(), sessionId, logWarn)
       : null,
   });
-  const assistantUsageCollector = new AssistantUsageCollector();
+  const usageOptions = {
+    codex: containerInput.usageAccountingMode === 'codex',
+  };
+  const assistantUsageCollector = new AssistantUsageCollector(usageOptions);
   // Live assistant snapshots carry message_start's placeholder output count;
   // the main and sidechain transcripts carry the CLI-merged final usage. The
   // loader reads only appended bytes, so every flushed message consults it.
@@ -2263,26 +2293,44 @@ async function runQueryAttempt(
     const activeSessionId = newSessionId || sessionId;
     if (!activeSessionId) return undefined;
     return path.join(resolveTranscriptDir(), `${activeSessionId}.jsonl`);
-  });
+  }, usageOptions);
   const emitResultUsage = (
     resultMessage: Record<string, unknown>,
     fallbackEventId: string,
+    boundary: UsageFlushBoundary = resultMessage.type === 'result'
+      ? 'result'
+      : 'interrupt',
   ): void => {
     const activeSessionId = newSessionId || sessionId;
+    // The settled usage replaces the live totals; later calls answer the
+    // next input.
+    assistantUsageCollector.resetUsageProgress();
     const assistantBatches: AssistantUsageBatch[] = [];
-    for (;;) {
-      const batch = assistantUsageCollector.drain(
-        activeSessionId,
-        transcriptUsageLoader,
-      );
-      if (!batch) break;
+    const recordBatch = (batch: AssistantUsageBatch) => {
       assistantBatches.push(batch);
       usageReconciler.recordAccounted(batch.tokens.modelUsage, {
         final: batch.final,
         completed: batch.completed,
       });
-    }
+    };
     const isResult = resultMessage.type === 'result';
+    const codexCumulative =
+      usageOptions.codex &&
+      isResult &&
+      Object.keys(resultMessage.modelUsage ?? {}).length > 0;
+    const lateChildren = codexCumulative
+      ? assistantUsageCollector.childrenWithResiduals()
+      : undefined;
+    for (;;) {
+      const batch = assistantUsageCollector.drain(
+        activeSessionId,
+        transcriptUsageLoader,
+        boundary,
+        lateChildren,
+      );
+      if (!batch) break;
+      recordBatch(batch);
+    }
     const reconciled = isResult
       ? usageReconciler.applyResult({
           usage: resultMessage.usage as SdkResultUsage | undefined,
@@ -2293,6 +2341,21 @@ async function runQueryAttempt(
           fallbackModelKey: queryModelRuntime.usageModelKey,
         })
       : { costUSD: 0 };
+    if (codexCumulative) {
+      // A late child may already be in an earlier result. Use this result's
+      // unassigned growth first, then its earlier possible coverage. Only
+      // uncovered tokens enter the reconciler's pending usage for later results.
+      const remaining = reconciled.residual && { ...reconciled.residual };
+      if (lateChildren) {
+        for (const batch of assistantUsageCollector.settleCumulativeChildren(
+          lateChildren,
+          transcriptUsageLoader,
+          remaining,
+        ))
+          recordBatch(batch);
+      }
+      if (remaining) assistantUsageCollector.recordChildResidual(remaining);
+    }
     if (
       activeSessionId &&
       (isResult || assistantBatches.length > 0) &&
@@ -2343,6 +2406,8 @@ async function runQueryAttempt(
         ...reconciled.residual,
       });
     }
+    const lastEvent = events.at(-1);
+    if (lastEvent) assistantUsageCollector.foldCarriedGeneration(lastEvent);
     events.forEach((event, index) => {
       // Result cost/duration/turn count describe the whole SDK result, so
       // attach them only to the final event instead of multiplying them.
@@ -2691,6 +2756,16 @@ async function runQueryAttempt(
     }
   };
 
+  const backgroundHoldKeepalive = new BackgroundHoldKeepalive({
+    intervalMs: backgroundHoldKeepaliveIntervalMs(
+      containerInput.hostIdleCloseMs,
+    ),
+    maxMs: BACKGROUND_HOLD_KEEPALIVE_MAX_MS,
+    pendingCount: () => processor.getBlockingPendingSdkTaskCount(),
+    onTick: () =>
+      emit({ status: 'stream', result: null, backgroundHoldKeepalive: true }),
+  });
+
   const armBackgroundProtocolDebtWatchdog = (
     blockingDebtCount: number,
   ): void => {
@@ -2788,6 +2863,9 @@ async function runQueryAttempt(
       inputTurnCompleted,
       ipcDeliveryTracker.hasPendingTurns,
     );
+    // The host books the hold from this same result.
+    if (candidate.pendingBgTasks > 0) backgroundHoldKeepalive.hold();
+    else backgroundHoldKeepalive.release();
     emit({
       status: 'success',
       // Proactive SDK text is control-plane only; user-visible speech must
@@ -2979,17 +3057,35 @@ async function runQueryAttempt(
   // Auto-compaction is configured through Claude Code's own environment
   // variables: they outrank the `autoCompactWindow` setting and apply to the
   // window Claude Code resolved for the model, 1M-native models included.
-  const claudeRuntimeEnv: ClaudeRuntimeEnv = buildClaudeRuntimeEnv(process.env);
+  const claudeRuntimeEnv: ClaudeRuntimeEnv = {
+    ...buildClaudeRuntimeEnv(process.env),
+    ...defaultToolSearchEnv(
+      process.env,
+      CLAUDE_PROVIDER_RUNTIME.endpointKind,
+      containerInput.toolSearch,
+    ),
+    ...subagentConcurrencyEnv(containerInput.subagents),
+  };
   // The bound connection outranks every settings file the CLI reads (the
   // admin's, the workspace's project and local ones), in host and container
   // mode alike.
   const flagSettings: Record<string, unknown> = {
-    ...pinBoundProviderSettings({
-      ...process.env,
-      ...claudeRuntimeEnv,
-    }),
+    ...pinSubagentConcurrency(
+      pinMaxOutputTokens(
+        pinToolSearch(
+          pinBoundProviderSettings({
+            ...process.env,
+            ...claudeRuntimeEnv,
+          }),
+          containerInput.toolSearch,
+        ),
+        containerInput.maxOutputTokens,
+      ),
+      containerInput.subagents,
+    ),
     ...webFetchPreflightSettings(containerInput.webFetchPreflightPolicy),
   };
+  const subagentDefinitions = sdkSubagentDefinitions(containerInput);
   const claudeMdExcludes = resolveHostClaudeMdExcludes({
     executionMode: contextAuditBase.executionMode,
     runtimePolicy: containerInput.agentProfile?.runtimePolicy,
@@ -3091,9 +3187,17 @@ async function runQueryAttempt(
       agentEffort
         ? `Run effort: ${agentEffort}`
         : containerInput.launchEffort === null
-          ? 'Run effort: none (the model takes no effort)'
+          ? 'Run effort: none passed (nothing picked for a model whose efforts are unknown, or the model takes none)'
           : 'Run effort: inherit Provider/SDK default',
     );
+    const runThinking = resolveRunSdkThinking(containerInput);
+    if (runThinking.type === 'disabled') {
+      log('Run thinking: off (the model does not reason)');
+    }
+    if (containerInput.toolSearch) log('Run tool search: on');
+    if (containerInput.maxOutputTokens) {
+      log(`Run reply limit: ${containerInput.maxOutputTokens} (pinned)`);
+    }
     if (Object.keys(claudeRuntimeEnv).length > 0) {
       log(
         `Claude runtime env: ${Object.entries(claudeRuntimeEnv)
@@ -3115,8 +3219,9 @@ async function runQueryAttempt(
       systemPrompt,
       allowedTools,
       disallowedTools: effectiveDisallowedTools,
-      thinking: { type: 'adaptive' as const, display: 'summarized' as const },
+      thinking: runThinking,
       ...(agentEffort ? { effort: agentEffort } : {}),
+      ...(subagentDefinitions ? { agents: subagentDefinitions } : {}),
       permissionMode: 'bypassPermissions' as const,
       allowDangerouslySkipPermissions: true,
       // Registers AskUserQuestion, which the CLI omits without a handler.
@@ -3527,6 +3632,16 @@ async function runQueryAttempt(
         assistantUsageCollector.observeStreamEvent(
           message as unknown as Record<string, unknown>,
         );
+        // A call just finished: the live totals for the run status bar.
+        // Display only; the ledger settles at the result.
+        const usageProgress = assistantUsageCollector.takeUsageProgress();
+        if (usageProgress && !suppressOutputAfterInterrupt) {
+          emit({
+            status: 'stream',
+            result: null,
+            streamEvent: { eventType: 'usage_progress', usageProgress },
+          });
+        }
         if (!suppressOutputAfterInterrupt) {
           visibleOutputStarted = true;
         }
@@ -3554,6 +3669,7 @@ async function runQueryAttempt(
       }
 
       if (message.type === 'tool_progress') {
+        if (isHookToolProgress(message)) continue;
         if (!suppressOutputAfterInterrupt) {
           visibleOutputStarted = true;
         }
@@ -3802,6 +3918,7 @@ async function runQueryAttempt(
         const assistantErrorClass = resolveAssistantErrorAttemptBoundary({
           error: assistantError,
           parentToolUseId: msgParentToolUseId,
+          errorText: assistantMessageText(message),
         });
         if (assistantErrorClass) {
           log(
@@ -3814,6 +3931,7 @@ async function runQueryAttempt(
           publishProviderFailure({
             error: assistantError,
             failureClass: assistantErrorClass,
+            errorText: assistantMessageText(message),
           });
           processor.discardPendingTextOutput();
           processor.cleanup();
@@ -3958,6 +4076,7 @@ async function runQueryAttempt(
           publishProviderFailure({
             error: 'rate_limit',
             failureClass: 'account',
+            errorText: textResult,
           });
           emitResultUsage(resultMsg, containerInput.turnId || generateTurnId());
           processor.discardPendingTextOutput();
@@ -4082,7 +4201,11 @@ async function runQueryAttempt(
         }
 
         // SDK 将某些 API 错误包装为 subtype=success 的 result（不抛异常）
-        if (textResult && isContextOverflowError(textResult)) {
+        if (
+          textResult &&
+          isErrorShapedResult(resultMsg, textResult) &&
+          isContextOverflowText(textResult)
+        ) {
           log(
             `Context overflow detected in result: ${textResult.slice(0, 100)}`,
           );
@@ -4433,7 +4556,7 @@ async function runQueryAttempt(
     }
 
     // 检测上下文溢出错误
-    if (isContextOverflowError(errorMessage)) {
+    if (isContextOverflowText(errorMessage)) {
       log(`Context overflow detected: ${errorMessage}`);
       // ── 发射已累积的部分回复，避免用户已看到的流式内容丢失 ──
       const partialText = processor.getFullText();
@@ -4554,6 +4677,7 @@ async function runQueryAttempt(
     if (cacheLine) logInfo(cacheLine);
     firstResponseWatchdog?.clear();
     clearBackgroundProtocolDebtWatchdog();
+    backgroundHoldKeepalive.release();
     backgroundResultGate.dispose();
     pendingBackgroundResult = undefined;
     // IPC watcher 清理：覆盖 try 块内的正常出口、catch 抛出，以及 try 内所有 early-return
@@ -4562,6 +4686,14 @@ async function runQueryAttempt(
     // 定时器，以及旧 watcher 抢先 drain 本应进入新 query 的 IPC 消息。
     ipcPolling = false;
     ipcQueryWatcher.close();
+    // A child's final stream event or sidechain may follow the last result.
+    if (usageOptions.codex) {
+      try {
+        emitResultUsage({}, '', 'query-end');
+      } catch (err) {
+        logWarn(`Failed to flush final Codex child usage: ${String(err)}`);
+      }
+    }
     cliSecretFiles?.dispose();
   }
 }
@@ -4871,7 +5003,9 @@ async function main(): Promise<void> {
   // Query loop: run query -> wait for IPC message -> run new query -> repeat
   let resumeAt: string | undefined;
   let overflowRetryCount = 0;
-  const MAX_OVERFLOW_RETRIES = 3;
+  // Claude Code has compacted and asked again before an overflow gets here,
+  // so one more attempt only covers a passing failure of that compaction.
+  const MAX_OVERFLOW_RETRIES = 2;
   let consecutiveCompactions = 0;
   const MAX_CONSECUTIVE_COMPACTIONS = 3;
   // 暂存的会话历史上下文：当 auto-continue 阶段发生 sessionResumeFailed 时，
@@ -4997,7 +5131,7 @@ async function main(): Promise<void> {
         );
 
         if (overflowRetryCount >= MAX_OVERFLOW_RETRIES) {
-          const errorMsg = `上下文溢出错误：已重试 ${MAX_OVERFLOW_RETRIES} 次仍失败。请联系管理员检查 CLAUDE.md 大小或减少会话历史。`;
+          const errorMsg = `the context still overflows after ${MAX_OVERFLOW_RETRIES} attempts`;
           log(errorMsg);
           writeOutput({
             status: 'error',
@@ -5008,10 +5142,9 @@ async function main(): Promise<void> {
           process.exit(1);
         }
 
-        // 未超过重试次数，等待后继续下一轮循环（会触发自动压缩）
-        log(
-          'Retrying query after context overflow (will trigger auto-compaction)...',
-        );
+        // Claude Code compacts on an overflow by itself and asks again; one
+        // that still reaches here may pass on a later attempt.
+        log('Retrying query after context overflow...');
         await new Promise((r) => setTimeout(r, 3000));
         continue;
       }

@@ -53,6 +53,7 @@ vi.mock('../src/middleware/auth.ts', async (importOriginal) => {
 const web = await import('../src/web.js');
 const db = await import('../src/db.js');
 const runtimeConfig = await import('../src/runtime-config.js');
+const automationStore = await import('../src/automation-store.js');
 const { GroupQueue } = await import('../src/group-queue.js');
 
 const app = web.createAppForTest({
@@ -315,7 +316,7 @@ describe('connection WebFetch policy API', () => {
     const target = createPolicyProvider();
     db.setSessionProviderId(folder, '', target.id);
     const response = await patchProvider(target.id, {
-      anthropicBaseUrl: 'https://new.example.test',
+      anthropicAuthToken: 'another-policy-key',
       webFetchPreflightPolicy: 'skip',
     });
     expect(response.status).toBe(200);
@@ -327,6 +328,22 @@ describe('connection WebFetch policy API', () => {
     expect(
       runtimeConfig.getProviderById(target.id)!.webFetchPreflightPolicy,
     ).toBe('skip');
+  });
+
+  test('a new address with a policy edit stops the runners and keeps the session', async () => {
+    const { folder, sessionId, queue } = bindPolicyQueue();
+    const target = createPolicyProvider();
+    db.setSessionProviderId(folder, '', target.id);
+    const response = await patchProvider(target.id, {
+      anthropicBaseUrl: 'https://new.example.test',
+      webFetchPreflightPolicy: 'skip',
+    });
+    expect(response.status).toBe(200);
+    expect(queue.stopGroup).toHaveBeenCalled();
+    expect(
+      queue.drainProviderRunnersForCredentialRefresh,
+    ).not.toHaveBeenCalled();
+    expect(db.getSession(folder)).toBe(sessionId);
   });
 });
 
@@ -435,6 +452,64 @@ describe('provider runtime apply is a lossless configuration mutation', () => {
     expect(db.archiveAgentProfile(profile.id, 'provider-runtime-admin')).toBe(
       'ok',
     );
+  });
+
+  test("blocks deleting an automation's connection until it is changed", async () => {
+    bindDeps(
+      {},
+      {
+        listDescendantJids: () => [],
+        pauseGroupsForMutation: () => ({ id: 12 }),
+        resumeGroupsAfterMutation: vi.fn(),
+        stopGroup: vi.fn(async () => {}),
+      },
+    );
+    const target = runtimeConfig.createProvider({
+      name: unique('automation-model-target'),
+      type: 'official',
+      anthropicApiKey: 'target-key',
+    });
+    const at = new Date().toISOString();
+    const automation = {
+      id: unique('automation'),
+      workspaceJid: 'web:automation-model-ws',
+      workspaceFolder: 'automation-model-ws',
+      createdBy: 'provider-runtime-admin',
+      name: '日报',
+      prompt: '汇总',
+      stopWhen: null,
+      schedule: { kind: 'manual' as const },
+      endAt: null,
+      sessionMode: 'fresh' as const,
+      targetSessionJid: null,
+      model: { modelConfigId: target.id, model: null, effort: null },
+      deliveryRouteJid: null,
+      silentWhenIdle: false,
+      preRunCheck: null,
+      execution: 'agent' as const,
+      scriptCommand: null,
+      // A paused one can run again: it counts too.
+      status: 'paused' as const,
+      statusReason: null,
+      nextFireAt: null,
+      lastFiredAt: null,
+      lastFinishedAt: null,
+      revision: 1,
+      createdAt: at,
+      updatedAt: at,
+    };
+    automationStore.insertAutomation(automation);
+
+    const refused = await deleteProvider(target.id);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({
+      error: '该模型配置仍被 1 个自动化使用，请先修改',
+    });
+    expect(runtimeConfig.getProviderById(target.id)).toBeTruthy();
+
+    automationStore.deleteAutomations([automation.id]);
+    expect((await deleteProvider(target.id)).status).toBe(200);
+    expect(runtimeConfig.getProviderById(target.id)).toBeFalsy();
   });
 
   test('keeps a capacity-queued descendant task instead of dropping it', async () => {
@@ -1019,7 +1094,7 @@ describe('provider session invalidation only removes attributable sessions', () 
     expect(db.getSession(folder)).toBeUndefined();
   });
 
-  test('clears an unbound session unless every changed protocol field is overridden', async () => {
+  test('a new address does not clear an unbound session whose workspace overrides the changed model', async () => {
     const folder = unique('partial-protocol-override');
     const jid = `web:${folder}`;
     const sessionId = unique('partial-override-session');
@@ -1043,7 +1118,7 @@ describe('provider session invalidation only removes attributable sessions', () 
     });
 
     expect(response.status).toBe(200);
-    expect(db.getSession(folder)).toBeUndefined();
+    expect(db.getSession(folder)).toBe(sessionId);
   });
 
   test('repairs a corrupt durable invalidation marker instead of leaving a permanent gate', async () => {

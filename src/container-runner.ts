@@ -38,7 +38,10 @@ import { isSingleUserHost } from './deployment-mode.js';
 export const SINGLE_USER_HOST_CONTAINER_REFUSAL =
   '单人宿主机模式不运行 Docker 工作区；请把工作区改为宿主机模式或切回多人模式。';
 import { logger } from './logger.js';
-import { isCodexGatewayBaseUrl } from './codex-gateway/resolve-gateway-url.js';
+import {
+  isCodexGatewayBaseUrl,
+  resolveCodexUsageAccountingMode,
+} from './codex-gateway/resolve-gateway-url.js';
 import {
   CodexGatewayRunnerLease,
   applyCodexGatewayNoProxy,
@@ -61,8 +64,12 @@ import {
   clearInheritedClaudeProviderEnv,
   getClaudeProviderConfig,
   getContainerEnvConfig,
+  derivedMaxOutputTokens,
+  getProviderById,
   getProviders,
+  providerModels,
   providerHasCredentials,
+  providerToolSearchEnabled,
   getSystemSettings,
   getEffectiveExternalDir,
   hasExplicitWorkspaceClaudeAuth,
@@ -104,6 +111,15 @@ import {
   windowOf,
   type ModelEffort,
 } from './model-providers.js';
+import {
+  launchSubagentDefault,
+  resolveSubagentLaunch,
+  resolveSubagentLaunchWithoutConnection,
+  subagentLaunchModels,
+  subagentPolicyModels,
+  toollessSubagents,
+  type SubagentLaunch,
+} from './agent-subagents.js';
 import { recordUsageEventConnection } from './runtime-state-store.js';
 import {
   normalizeUsageLimitResetAt,
@@ -115,7 +131,7 @@ import {
   chatGptDefaultModel,
   chatGptLaunchModel,
   resolveAgentLaunchModel,
-  resolveLaunchEffort,
+  resolveLaunchReasoning,
   resolveSessionLaunchOverrides,
   sessionModelHasChanged,
   type SessionLaunchOverrides,
@@ -133,6 +149,7 @@ import type {
   UnifiedProvider,
 } from './runtime-config.js';
 import { resolveProviderWebFetchPreflightPolicy } from './provider-web-fetch-policy.js';
+import { attachMagpieUsageLimitReset } from './magpie-usage-limit.js';
 import {
   loadManagedMcpLayers,
   resolveManagedMcpPolicy,
@@ -180,6 +197,7 @@ import { RegisteredGroup } from './types.js';
 import type {
   AgentProfile,
   AgentProfileRuntimePolicy,
+  AgentSubagentPolicy,
   ChannelTurnContext,
   InteractionMode,
 } from './types.js';
@@ -225,7 +243,10 @@ import {
   type FeishuCliRuntimeBinding,
 } from './feishu-cli-runtime.js';
 import { assertValidWorkspaceFolderName } from './workspace-folder.js';
-import { resolveRunnerLivenessTimeouts } from './runner-liveness.js';
+import {
+  resolveRunnerLivenessTimeouts,
+  type RunnerLivenessTimeouts,
+} from './runner-liveness.js';
 import {
   applyLaunchEffortEnv,
   resolveAgentSdkEffort,
@@ -676,6 +697,8 @@ function ensureSettingsJson(
 export interface ContainerInput {
   prompt: string;
   sessionId?: string;
+  /** Host-derived accounting semantics for the selected Codex gateway only. */
+  usageAccountingMode?: 'codex';
   /**
    * The effort the host resolved for this launch: Claude Code runs at it, and
    * null means none is sent at all, not even the Agent's own effort as the
@@ -684,6 +707,11 @@ export interface ContainerInput {
    * the Agent's effort then goes as before.
    */
   launchEffort?: string | null;
+  /**
+   * The Agent's sub-agents resolved for this launch's connection
+   * (agent-subagents.ts): SDK definitions and the concurrency cap.
+   */
+  subagents?: SubagentLaunch;
   /** Exact GroupQueue query attempt for Web stream fencing. */
   queryRunId?: string;
   groupFolder: string;
@@ -692,6 +720,29 @@ export interface ContainerInput {
   interactionMode?: InteractionMode;
   /** Set when the selected connection skips WebFetch's domain check; read at launch. */
   webFetchPreflightPolicy?: 'skip';
+  /**
+   * Set when the launch's model is declared to take no effort and not to
+   * reason: the Runner turns Claude Code's thinking off for the run.
+   */
+  thinking?: 'disabled';
+  /**
+   * Set when the selected connection turns Claude Code's tool search on: the
+   * Runner pins ENABLE_TOOL_SEARCH=true in the flag settings. Read at launch.
+   */
+  toolSearch?: true;
+  /**
+   * The reply limit HappyClaw derived for this launch from its models'
+   * declarations (derivedMaxOutputTokens): the Runner pins it as
+   * CLAUDE_CODE_MAX_OUTPUT_TOKENS above every settings file. Absent when
+   * HappyClaw derived none, which leaves the key to the settings.
+   */
+  maxOutputTokens?: number;
+  /**
+   * The shortest silence the host tolerates before it closes the runner: the
+   * idle close of resolveRunnerLivenessTimeouts (the process watchdog is never
+   * shorter). The Runner paces its background-hold keepalive by it.
+   */
+  hostIdleCloseMs?: number;
   /** Source JID of the latest message that triggered this run (e.g. `discord:123…`).
    * Used by per-channel MCP tools (discord_*, etc.) to identify the current
    * incoming chat. Undefined when chatJid already encodes the IM source. */
@@ -853,6 +904,29 @@ export function applyProviderFailureDisposition(
     !deferUsageLimitFailure(output, selectedProfileId, waitScope);
   applyKnownProviderFailureDisposition(output, terminal);
   return terminal;
+}
+
+/**
+ * applyProviderFailureDisposition for a launch on `model`, once magpie has
+ * said when a model it refused for its usage limit renews, so that the
+ * input can wait for it. The quotas read is bounded to a few seconds
+ * (MAGPIE_LIMIT_QUOTAS_TIMEOUT_MS) rather than deciding first and parking
+ * later: a decided failure has already been projected to the user, and a
+ * second, later verdict on the same input would be harder to keep right
+ * than a short wait before the one verdict.
+ */
+async function settleProviderFailure(
+  output: ContainerOutput,
+  selectedProfileId: string | null,
+  model: string | null | undefined,
+  input: ContainerInput,
+): Promise<boolean> {
+  await attachMagpieUsageLimitReset(output, selectedProfileId, model);
+  return applyProviderFailureDisposition(
+    output,
+    selectedProfileId,
+    usageLimitWaitScopeFor(input),
+  );
 }
 
 /** The lane and durable input a provider failure belongs to. */
@@ -1493,6 +1567,8 @@ export interface ModelLaunch {
    * on a ChatGPT subscription, whose gateway applies the effort).
    */
   effort: ModelEffort | null;
+  /** The model is declared to take no effort and not to reason. */
+  thinkingDisabled?: true;
   /** ChatGPT only: the conversation's own effort pick. */
   sessionEffort?: string;
   /** ChatGPT only: the Agent's effort, else the inherited main Agent's. */
@@ -1505,8 +1581,10 @@ export interface ModelLaunch {
  * names none), else the model the supplying profile names, else the
  * connection's own. Effort: the conversation's pick, the Agent's explicit
  * effort, the inherited main Agent's, each only if the model takes it, else
- * the model's default; nothing for a model without efforts. With no model
- * at all (a pass-through relay) the Agent's explicit effort.
+ * the model's default (resolveLaunchReasoning): any of them as picked for a
+ * model whose efforts are unknown, nothing and thinking off for one declared
+ * to take none. With no model at all (a pass-through relay) the Agent's
+ * explicit effort.
  */
 export function resolveModelLaunch(
   binding: ModelBinding & { provider: UnifiedProvider },
@@ -1543,17 +1621,19 @@ export function resolveModelLaunch(
     };
   }
   const runs = model ?? provider.anthropicModel;
+  // A pass-through relay names no model: nothing is known to rule the
+  // Agent's explicit effort out, so it goes as set.
+  if (!runs)
+    return { ...(model ? { model } : {}), effort: agentEffort ?? null };
+  const reasoning = resolveLaunchReasoning(provider, runs, [
+    overrides.effort,
+    agentEffort,
+    binding.inheritedEffort,
+  ]);
   return {
     ...(model ? { model } : {}),
-    // A pass-through relay names no model: nothing is known to rule the
-    // Agent's explicit effort out, so it goes as set.
-    effort: runs
-      ? resolveLaunchEffort(provider, runs, [
-          overrides.effort,
-          agentEffort,
-          binding.inheritedEffort,
-        ])
-      : (agentEffort ?? null),
+    effort: reasoning.effort,
+    ...(reasoning.thinkingDisabled ? { thinkingDisabled: true as const } : {}),
   };
 }
 
@@ -1771,6 +1851,7 @@ export function trySelectPoolProvider(
   modelConfigId?: string | null,
   agentModel?: string | null,
   agentEffort?: SdkAgentEffort,
+  subagentPolicy?: AgentSubagentPolicy,
 ): PoolProviderSelection | null {
   const binding = resolveModelBinding(
     { modelConfigId, model: agentModel },
@@ -1795,13 +1876,31 @@ export function trySelectPoolProvider(
     getSystemSettings().fallbackModel,
     provider,
   );
+  const subagents = resolveConnectionSubagents(
+    subagentPolicy,
+    provider,
+    !!modelConfigId && modelConfigId === provider.id,
+    launch.model ?? provider.anthropicModel,
+    { groupFolder, agentId },
+  );
+  const subagentModels = subagentLaunchModels(subagents);
   return withSessionModel(
     {
       profileId: provider.id,
+      ...(Object.keys(subagents).length > 0 ? { subagents } : {}),
       resolved: {
-        config: launch.model
-          ? { ...resolved.config, anthropicModel: launch.model }
-          : resolved.config,
+        // The fallback and the sub-agents' models ride along so their reply
+        // limits count too; the Agent's default sub-agent model takes the
+        // connection's role.
+        config: {
+          ...resolved.config,
+          ...(launch.model ? { anthropicModel: launch.model } : {}),
+          ...(fallbackModel ? { fallbackModel } : {}),
+          ...(subagents.defaultModel
+            ? { subagentModel: subagents.defaultModel }
+            : {}),
+          ...(subagentModels.length > 0 ? { subagentModels } : {}),
+        },
         customEnv: resolved.customEnv,
         ...(launch.effort ? { launchEffort: launch.effort } : {}),
         ...(fallbackModel ? { fallbackModel } : {}),
@@ -1816,10 +1915,92 @@ export function trySelectPoolProvider(
       ...(provider.codexOAuthCredentials
         ? {}
         : { launchEffort: launch.effort }),
+      ...(launch.thinkingDisabled ? { thinkingDisabled: true as const } : {}),
     },
     groupFolder,
     agentId,
   );
+}
+
+/**
+ * Log the sub-agents a launch leaves out because none of their tools is one
+ * a session has (saved before such a list was refused, or the tools a
+ * session lacks changed since).
+ */
+function warnToollessSubagents(
+  policy: AgentSubagentPolicy | undefined,
+  context: { groupFolder: string; agentId?: string | null },
+): void {
+  const toolless = toollessSubagents(policy);
+  if (toolless.length === 0) return;
+  logger.warn(
+    {
+      groupFolder: context.groupFolder,
+      agentId: context.agentId || null,
+      subagents: toolless,
+    },
+    'Agent sub-agent has no tool a session offers; it is left out of the launch',
+  );
+}
+
+/**
+ * The Agent's sub-agents on a launch on `provider`. Names of the Agent's
+ * connection apply only there, and only while it offers them: a name it
+ * dropped is logged and the sub-agent inherits, as a dropped Agent model
+ * does. A ChatGPT subscription runs every tier on the turn's model, so no
+ * name or effort applies on it. An effort goes to the model a sub-agent runs
+ * on as the main model's would (resolveLaunchReasoning): a model declared to
+ * take none gets none, one nothing is known about gets it as picked.
+ */
+export function resolveConnectionSubagents(
+  policy: AgentSubagentPolicy | undefined,
+  provider: UnifiedProvider,
+  onAgentConnection: boolean,
+  turnModel: string,
+  context: { groupFolder: string; agentId?: string | null; warn?: boolean },
+): SubagentLaunch {
+  if (!policy) return {};
+  if (context.warn !== false) warnToollessSubagents(policy, context);
+  const chatGpt = !!provider.codexOAuthCredentials;
+  const models = providerModels(provider);
+  const appliesHere = onAgentConnection && !chatGpt && models.length > 0;
+  if (appliesHere && context.warn !== false) {
+    const gone = subagentPolicyModels(policy).filter(
+      (model) => !findModelEntry(models, model),
+    );
+    if (gone.length > 0) {
+      logger.warn(
+        {
+          groupFolder: context.groupFolder,
+          agentId: context.agentId || null,
+          providerId: provider.id,
+          models: gone,
+        },
+        'Agent sub-agent model is no longer offered by its configuration; the sub-agent follows the configuration',
+      );
+    }
+  }
+  const agentDefault =
+    appliesHere && policy.model
+      ? findModelEntry(models, policy.model)?.id
+      : undefined;
+  // A definition without a model runs the default sub-agent model, else the
+  // turn's (Claude Code's own choice only covers its built-in agents).
+  const inherited =
+    launchSubagentDefault(provider, agentDefault, turnModel).model ?? turnModel;
+  return resolveSubagentLaunch({
+    policy,
+    onAgentConnection: appliesHere,
+    models,
+    takesEffort: (model, effort) => {
+      const runs = model ?? inherited;
+      return (
+        !chatGpt &&
+        !!runs &&
+        resolveLaunchReasoning(provider, runs, [effort]).effort === effort
+      );
+    },
+  });
 }
 
 export interface PoolProviderSelection {
@@ -1844,6 +2025,10 @@ export interface PoolProviderSelection {
   gatewayAgentEffort?: string;
   /** ContainerInput.launchEffort for this launch; absent on ChatGPT. */
   launchEffort?: string | null;
+  /** ContainerInput.thinking for this launch. */
+  thinkingDisabled?: true;
+  /** ContainerInput.subagents for this launch. */
+  subagents?: SubagentLaunch;
 }
 
 /**
@@ -1866,7 +2051,12 @@ export function leaveSessionConnection(
   return { profileId: '', previousProviderId: boundId, resetSession: true };
 }
 
-/** The input a launch starts with: a connection switch, its effort. */
+/**
+ * The input a launch starts with: a connection switch, its effort, whether
+ * its model thinks and the Agent's sub-agents. A thinking flag or sub-agents
+ * the caller's input still carries from an earlier launch are replaced,
+ * never inherited.
+ */
 export function prepareLaunchInput(
   input: ContainerInput,
   selection: PoolProviderSelection | null,
@@ -1875,9 +2065,20 @@ export function prepareLaunchInput(
     input,
     selection ?? leaveSessionConnection(input.groupFolder, input.agentId),
   );
-  return selection?.launchEffort !== undefined
-    ? { ...switched, launchEffort: selection.launchEffort }
-    : switched;
+  const policy = input.agentProfile?.runtimePolicy?.subagents;
+  if (!selection) warnToollessSubagents(policy, input);
+  const subagents = selection
+    ? (selection.subagents ?? {})
+    : resolveSubagentLaunchWithoutConnection(policy);
+  const { thinking: _thinking, subagents: _subagents, ...rest } = switched;
+  return {
+    ...rest,
+    ...(Object.keys(subagents).length > 0 ? { subagents } : {}),
+    ...(selection?.launchEffort !== undefined
+      ? { launchEffort: selection.launchEffort }
+      : {}),
+    ...(selection?.thinkingDisabled ? { thinking: 'disabled' as const } : {}),
+  };
 }
 
 /**
@@ -1955,6 +2156,7 @@ export function prepareHostPlugins(
  * turn's model, with `[1m]` when the connection gives it a window above
  * Claude Code's default. On an official connection only a declared window
  * counts (`[1m]` there is the billed 1M opt-in); ChatGPT maps names itself.
+ * None on a magpie connection that does not list it.
  */
 export function fallbackLaunchModel(
   fallbackModel: string | null | undefined,
@@ -1964,11 +2166,50 @@ export function fallbackLaunchModel(
   if (!model) return undefined;
   if (!provider || provider.codexOAuthCredentials) return model;
   const models = effectiveProviderModels(provider);
+  // magpie hands a model it does not list to whatever its own Claude Code
+  // configuration names, so the global fallback goes there only by a name
+  // the connection lists.
+  if (provider.gateway === 'magpie' && !findModelEntry(models, model)) {
+    return undefined;
+  }
   return launchModelName(
     model,
     provider.anthropicBaseUrl
       ? windowOf(models, model)
       : findModelEntry(models, model)?.contextWindow,
+  );
+}
+
+/**
+ * ContainerInput.toolSearch for a launch on `providerId`: set when the
+ * connection turns Claude Code's tool search on. A launch on the
+ * Workspace's own environment follows Claude Code's settings.
+ */
+export function resolveProviderToolSearch(
+  providerId: string | null,
+): true | undefined {
+  const provider = providerId ? getProviderById(providerId) : null;
+  return provider && providerToolSearchEnabled(provider) ? true : undefined;
+}
+
+/**
+ * ContainerInput.maxOutputTokens for a launch on `resolved`: the reply limit
+ * HappyClaw derived (and wrote into the launch env), with the Workspace's
+ * own env override taken into account. None without a connection.
+ */
+export function resolveLaunchMaxOutputTokens(
+  resolved:
+    | Pick<PoolProviderSelection['resolved'], 'config' | 'customEnv'>
+    | undefined,
+  groupFolder: string,
+): number | undefined {
+  if (!resolved) return undefined;
+  return (
+    derivedMaxOutputTokens(
+      resolved.config,
+      resolved.customEnv,
+      getContainerEnvConfig(groupFolder).customEnv,
+    ) ?? undefined
   );
 }
 
@@ -2055,6 +2296,7 @@ interface PreparedVolumeMounts {
   dockerOauthLaunch: OAuthLaunchSnapshot | null;
   /** Selected provider routes through the ChatGPT/Codex 订阅网关; docker run needs host.docker.internal. */
   usesCodexGateway: boolean;
+  usageAccountingMode?: 'codex';
   /** Selected provider endpoint was rewritten from host loopback to host.docker.internal. */
   providerNeedsHostGateway: boolean;
 }
@@ -2406,9 +2648,13 @@ function prepareVolumeMounts(
   if (mcpPolicyMode !== 'inherit') {
     envLines.push(`HAPPYCLAW_AGENT_MCP_POLICY=${mcpPolicyMode}`);
   }
+  // With a connection, its launch decided the fallback (none at all on a
+  // magpie connection that does not list it).
   applyFallbackModelToEnvLines(
     envLines,
-    resolvedProvider?.fallbackModel ?? getSystemSettings().fallbackModel,
+    resolvedProvider
+      ? (resolvedProvider.fallbackModel ?? '')
+      : getSystemSettings().fallbackModel,
   );
   applyFeishuCliBindingToEnvLines(envLines, feishuCliBinding);
   applyContainerProxyEnvLines(envLines, containerProxy.envLines);
@@ -2542,6 +2788,10 @@ function prepareVolumeMounts(
     hostPlugins: pluginSkills,
     dockerOauthLaunch,
     usesCodexGateway,
+    usageAccountingMode: resolveCodexUsageAccountingMode(
+      rawGlobalConfig.anthropicBaseUrl,
+      effectiveContainerOverride.anthropicBaseUrl,
+    ),
     providerNeedsHostGateway,
   };
 }
@@ -3167,6 +3417,7 @@ export async function runContainerAgent(
     input.agentProfile?.modelConfigId,
     input.agentProfile?.model,
     resolveAgentSdkEffort(input.agentProfile?.runtimePolicy),
+    input.agentProfile?.runtimePolicy?.subagents,
   );
   const selectedProfileId = poolResult?.profileId ?? null;
   const selectedProviderQuotaEpoch = selectedProfileId
@@ -3318,12 +3569,20 @@ export async function runContainerAgent(
         );
         container.kill();
       });
+      const liveness = runnerLivenessFor(group);
       // Derive a new input with docker-runtime plugins injected; never mutate
       // the caller's `input` object (queue/log/retry paths reuse the same ref).
       const dockerInput: ContainerInput = {
         ...input,
+        usageAccountingMode: preparedLaunch.usageAccountingMode,
+        hostIdleCloseMs: liveness.idleCloseMs,
         webFetchPreflightPolicy:
           resolveProviderWebFetchPreflightPolicy(selectedProfileId),
+        toolSearch: resolveProviderToolSearch(selectedProfileId),
+        maxOutputTokens: resolveLaunchMaxOutputTokens(
+          resolvedProvider,
+          group.folder,
+        ),
         workspaceMemoryMutationSigningSecret,
         workspaceMemoryRunnerInstanceId,
         plugins: dockerPlugins,
@@ -3337,12 +3596,7 @@ export async function runContainerAgent(
       container.stdin.end();
 
       let timedOut = false;
-      const systemSettings = getSystemSettings();
-      const timeoutMs = resolveRunnerLivenessTimeouts({
-        executionTimeoutMs:
-          group.containerConfig?.timeout || systemSettings.containerTimeout,
-        idleTimeoutMs: systemSettings.idleTimeout,
-      }).watchdogMs;
+      const timeoutMs = liveness.watchdogMs;
 
       const killOnTimeout = () => {
         timedOut = true;
@@ -3502,10 +3756,11 @@ export async function runContainerAgent(
           );
         }
         if (output.providerFailure) {
-          const terminal = applyProviderFailureDisposition(
+          const terminal = await settleProviderFailure(
             output,
             selectedProfileId,
-            usageLimitWaitScopeFor(input),
+            resolvedProvider?.config.anthropicModel,
+            input,
           );
           providerFailureTerminal = terminal;
           providerFailureDecision = output;
@@ -3625,10 +3880,11 @@ export async function runContainerAgent(
     }
     if (result.providerFailure) {
       if (providerFailureTerminal === undefined) {
-        providerFailureTerminal = applyProviderFailureDisposition(
+        providerFailureTerminal = await settleProviderFailure(
           result,
           selectedProfileId,
-          usageLimitWaitScopeFor(input),
+          resolvedProvider?.config.anthropicModel,
+          input,
         );
       } else {
         applyKnownProviderFailureDisposition(result, providerFailureTerminal);
@@ -4247,6 +4503,7 @@ export async function runHostAgent(
     input.agentProfile?.modelConfigId,
     input.agentProfile?.model,
     resolveAgentSdkEffort(input.agentProfile?.runtimePolicy),
+    input.agentProfile?.runtimePolicy?.subagents,
   );
   const hostSelectedProfileId = hostPoolResult?.profileId ?? null;
   const hostProviderQuotaEpoch = hostSelectedProfileId
@@ -4314,9 +4571,9 @@ export async function runHostAgent(
         hostEnv[line.slice(0, eqIdx)] = line.slice(eqIdx + 1);
       }
     }
-    const hostFallbackModel =
-      hostPoolResult?.resolved.fallbackModel ??
-      getSystemSettings().fallbackModel?.trim();
+    const hostFallbackModel = hostPoolResult
+      ? hostPoolResult.resolved.fallbackModel
+      : getSystemSettings().fallbackModel?.trim();
     if (hostFallbackModel) {
       hostEnv['HAPPYCLAW_FALLBACK_MODEL'] = hostFallbackModel;
     } else {
@@ -4617,10 +4874,23 @@ export async function runHostAgent(
       // prepareHostPlugins mirrors the docker path's pre-spawn materialize so
       // a freshly-enabled v2 user (no runtime/ on disk yet) doesn't see 0
       // plugins.
+      const liveness = runnerLivenessFor(group);
       const hostInput: ContainerInput = {
         ...input,
+        usageAccountingMode: resolveCodexUsageAccountingMode(
+          rawGlobalConfig.anthropicBaseUrl,
+          hostSelectedProfileId
+            ? undefined
+            : containerOverride.anthropicBaseUrl,
+        ),
+        hostIdleCloseMs: liveness.idleCloseMs,
         webFetchPreflightPolicy: resolveProviderWebFetchPreflightPolicy(
           hostSelectedProfileId,
+        ),
+        toolSearch: resolveProviderToolSearch(hostSelectedProfileId),
+        maxOutputTokens: resolveLaunchMaxOutputTokens(
+          hostPoolResult?.resolved,
+          group.folder,
         ),
         workspaceMemoryMutationSigningSecret,
         workspaceMemoryRunnerInstanceId,
@@ -4638,12 +4908,7 @@ export async function runHostAgent(
 
       // 9. 超时管理
       let timedOut = false;
-      const systemSettings = getSystemSettings();
-      const timeoutMs = resolveRunnerLivenessTimeouts({
-        executionTimeoutMs:
-          group.containerConfig?.timeout || systemSettings.containerTimeout,
-        idleTimeoutMs: systemSettings.idleTimeout,
-      }).watchdogMs;
+      const timeoutMs = liveness.watchdogMs;
 
       let killTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -4782,10 +5047,11 @@ export async function runHostAgent(
           );
         }
         if (output.providerFailure) {
-          const terminal = applyProviderFailureDisposition(
+          const terminal = await settleProviderFailure(
             output,
             hostSelectedProfileId,
-            usageLimitWaitScopeFor(input),
+            hostPoolResult?.resolved.config.anthropicModel,
+            input,
           );
           hostProviderFailureTerminal = terminal;
           hostProviderFailureDecision = output;
@@ -4894,10 +5160,11 @@ export async function runHostAgent(
     }
     if (hostResult.providerFailure) {
       if (hostProviderFailureTerminal === undefined) {
-        hostProviderFailureTerminal = applyProviderFailureDisposition(
+        hostProviderFailureTerminal = await settleProviderFailure(
           hostResult,
           hostSelectedProfileId,
-          usageLimitWaitScopeFor(input),
+          hostPoolResult?.resolved.config.anthropicModel,
+          input,
         );
       } else {
         applyKnownProviderFailureDisposition(
@@ -4928,6 +5195,22 @@ export async function runHostAgent(
 
 /** A concrete agent runner (Docker or host) — both share this signature. */
 export type AgentRunner = typeof runContainerAgent | typeof runHostAgent;
+
+/**
+ * The idle close and process watchdog of a runner launched for `group`. The
+ * host's idle close and the idle close the Runner is told
+ * (`ContainerInput.hostIdleCloseMs`) both come from here, for the same group.
+ */
+export function runnerLivenessFor(
+  group: Pick<RegisteredGroup, 'containerConfig'>,
+): RunnerLivenessTimeouts {
+  const systemSettings = getSystemSettings();
+  return resolveRunnerLivenessTimeouts({
+    executionTimeoutMs:
+      group.containerConfig?.timeout || systemSettings.containerTimeout,
+    idleTimeoutMs: systemSettings.idleTimeout,
+  });
+}
 
 /**
  * Model-tier fallback lives inside agent-runner, and provider failover for a

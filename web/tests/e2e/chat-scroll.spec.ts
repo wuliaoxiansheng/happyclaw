@@ -217,6 +217,12 @@ test('older pages load above the reader without moving the visible rows', async 
   expect(Math.abs((offset ?? 0) - anchor.y)).toBeLessThan(3);
   expect((await metrics(page)).top).toBeGreaterThan(100);
 
+  // Measuring must stay settled after the temporary reading-anchor hold ends.
+  await page.waitForTimeout(500);
+  const settledOffset = await rowOffset(page, anchor.text);
+  expect(settledOffset).not.toBeNull();
+  expect(Math.abs((settledOffset ?? 0) - anchor.y)).toBeLessThan(3);
+
   // Scrolling up again keeps paging until the history is exhausted.
   for (let i = 0; i < 2; i += 1) {
     await scrollTranscriptTo(page, 50);

@@ -230,6 +230,12 @@ describe('schema version head', () => {
     // the workspace root (schema-v90-workspace-workdirs.test.ts).
     // v91: Web Push subscriptions, web_push_subscriptions, created by
     // web-push-store.ts (schema-v91-web-push.test.ts).
-    expect(db.CURRENT_SCHEMA_VERSION).toBe(91);
+    // v92: automations.model_config_id / model / reasoning_effort, the model
+    // an automation's run sessions use (schema-v92-automation-model.test.ts).
+    // v93: second login factors, user_totp and user_recovery_codes, created
+    // by auth-factor-store.ts (schema-v93-auth-factors.test.ts).
+    // v94: passkeys, webauthn_credentials, created by auth-factor-store.ts
+    // (schema-v94-passkeys.test.ts).
+    expect(db.CURRENT_SCHEMA_VERSION).toBe(94);
   });
 });

@@ -21,6 +21,15 @@ const SHARED_TMP =
 const FAKE_RUNNER = path.join(SHARED_TMP, 'fake-effort-runner.mjs');
 const CAPTURE = path.join(SHARED_TMP, 'runner-saw.json');
 
+// This fixture checks launch effort, not the user's credential store.
+vi.mock('../src/macos-keychain-credentials.js', () => ({
+  removeClaudeKeychainOAuth: vi.fn(async () => {}),
+  syncClaudeKeychainOAuth: vi.fn(
+    async (_dir: string, options: { claudeAiOauth: unknown }) =>
+      options.claudeAiOauth,
+  ),
+}));
+
 vi.mock('child_process', async (importOriginal) => {
   const real = await importOriginal<typeof import('child_process')>();
   return {

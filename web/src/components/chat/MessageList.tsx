@@ -512,13 +512,17 @@ export const MessageList = memo(function MessageList({
     pinned: boolean;
   } | null>(null);
   const swappedIdRef = useRef<string | null>(null);
-  // The swapped-in row keeps the streaming block's place on screen briefly.
+  // Hold the visible row while prepended or swapped-in rows finish measuring.
   const anchorHoldRef = useRef<{
     id: string;
     anchorTop: number;
     until: number;
   } | null>(null);
-  const SWAP_ANCHOR_HOLD_MS = 400;
+  const READING_ANCHOR_HOLD_MS = 400;
+  const pendingPrependRef = useRef<{
+    id: string;
+    anchorTop: number;
+  } | null>(null);
   /** How long after a resize pin a scroll event landing there is still layout. */
   const RESIZE_PIN_WINDOW_MS = 300;
   const applyAnchorHold = useCallback(() => {
@@ -537,6 +541,24 @@ export const MessageList = memo(function MessageList({
     layoutScrollTopRef.current = parent.scrollTop + delta;
     parent.scrollTop += delta;
   }, []);
+  const holdReadingAnchor = useCallback(
+    (id: string, anchorTop: number) => {
+      const hold = {
+        id,
+        anchorTop,
+        until: Date.now() + READING_ANCHOR_HOLD_MS,
+      };
+      anchorHoldRef.current = hold;
+      const keepAnchor = () => {
+        if (anchorHoldRef.current !== hold) return;
+        applyAnchorHold();
+        if (Date.now() < hold.until) requestAnimationFrame(keepAnchor);
+        else anchorHoldRef.current = null;
+      };
+      keepAnchor();
+    },
+    [applyAnchorHold],
+  );
   const committedStreamRef = useRef({
     hasLive,
     hasSettled,
@@ -544,6 +566,29 @@ export const MessageList = memo(function MessageList({
   });
   {
     const committed = committedStreamRef.current;
+    const previousFirst = committed.messages[0]?.id;
+    if (
+      previousFirst &&
+      previousFirst !== timelineMessages[0]?.id &&
+      timelineMessages.some((message) => message.id === previousFirst) &&
+      !scrollStateRef.current.autoScroll &&
+      !pendingPrependRef.current
+    ) {
+      // Capture the committed DOM before the older page changes row indices.
+      const parent = parentRef.current;
+      if (parent) {
+        const viewport = parent.getBoundingClientRect();
+        const row = Array.from(
+          parent.querySelectorAll<HTMLElement>('[data-message-id]'),
+        ).find((node) => node.getBoundingClientRect().bottom > viewport.top);
+        if (row?.dataset.messageId) {
+          pendingPrependRef.current = {
+            id: row.dataset.messageId,
+            anchorTop: row.getBoundingClientRect().top - viewport.top,
+          };
+        }
+      }
+    }
     // The card a final replaces: the settled one, or a live one finalized
     // without run_finished first.
     const replaced =
@@ -998,6 +1043,9 @@ export const MessageList = memo(function MessageList({
     const added =
       totalSize + loadingRowHeightRef.current - committedTotalRef.current;
     if (added > 0) parent.scrollTop += added;
+    const anchor = pendingPrependRef.current;
+    pendingPrependRef.current = null;
+    if (anchor) holdReadingAnchor(anchor.id, anchor.anchorTop);
     if (parent.scrollTop < 100 && hasMore && !loading) onLoadMore();
     // Only a change of the first row is a prepend; size changes alone are not.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1167,20 +1215,8 @@ export const MessageList = memo(function MessageList({
       return;
     }
     if (swap.anchorTop === null) return;
-    const hold = {
-      id: swap.id,
-      anchorTop: swap.anchorTop,
-      until: Date.now() + SWAP_ANCHOR_HOLD_MS,
-    };
-    anchorHoldRef.current = hold;
-    const keepAnchor = () => {
-      if (anchorHoldRef.current !== hold) return;
-      applyAnchorHold();
-      if (Date.now() < hold.until) requestAnimationFrame(keepAnchor);
-      else anchorHoldRef.current = null;
-    };
-    keepAnchor();
-  }, [flatMessages, applyAnchorHold]);
+    holdReadingAnchor(swap.id, swap.anchorTop);
+  }, [flatMessages, holdReadingAnchor]);
   // Rows that measure during the swap commit re-render synchronously before
   // paint; re-anchor in that commit too, not a frame later.
   useLayoutEffect(() => {

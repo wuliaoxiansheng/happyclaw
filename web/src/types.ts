@@ -112,13 +112,21 @@ export interface AgentProfile {
 /**
  * One model of a connection as the chat picker and the Agent forms get it:
  * its resolved capabilities (efforts low to high, empty when none; window
- * null when unknown) and where the efforts come from.
+ * null when unknown), where the efforts come from, and what its vendor says
+ * about it (absent on older servers). `effortsSource: 'none'` is a model
+ * nothing is known about, which may run at any effort.
  */
 export type ConnectionModel = { id: string } & Pick<
   ResolvedModelCapabilities,
   'efforts' | 'defaultEffort' | 'contextWindow'
 > &
-  Partial<Pick<ResolvedModelCapabilities, 'effortsSource'>>;
+  Partial<Pick<ResolvedModelCapabilities, 'effortsSource'>> & {
+    /** The vendor's name for the model, when its list gives one. */
+    displayName?: string | null;
+    maxOutputTokens?: number | null;
+    vendor?: string | null;
+    upstreamMissingSince?: string | null;
+  };
 
 export interface ModelConfigOption {
   id: string;
@@ -130,6 +138,8 @@ export interface ModelConfigOption {
   usable?: boolean;
   /** Every model an Agent may pin within this connection, its own included. */
   models: ConnectionModel[];
+  /** A ChatGPT subscription: no separate sub-agent model. */
+  chatgpt?: boolean;
 }
 
 /** A binding an Agent can follow: who supplies the connection and model. */
@@ -189,6 +199,27 @@ export interface AgentProfileRuntimePolicy {
     mode: 'inherit' | 'custom' | 'disabled';
     ids: string[];
   };
+  /** Absent when the Agent sets nothing about sub-agents. */
+  subagents?: AgentSubagentPolicy | null;
+}
+
+export type SubagentEffortLevel = Exclude<AgentEffortLevel, 'inherit'>;
+
+/** A user-defined sub-agent; its model is one of the Agent's connection. */
+export interface AgentSubagentDefinition {
+  name: string;
+  description: string;
+  prompt: string;
+  /** null inherits every tool. */
+  tools: string[] | null;
+  model: string | null;
+  effort: SubagentEffortLevel | null;
+}
+
+export interface AgentSubagentPolicy {
+  model: string | null;
+  max_concurrent: number | null;
+  definitions: AgentSubagentDefinition[];
 }
 
 export interface AgentProfileRuntimePolicyPatch {
@@ -200,6 +231,8 @@ export interface AgentProfileRuntimePolicyPatch {
     host?: Partial<NonNullable<AgentProfileRuntimePolicy['skills']['host']>>;
   };
   mcp?: Partial<AgentProfileRuntimePolicy['mcp']>;
+  /** Saved as one unit; null clears it. */
+  subagents?: AgentSubagentPolicy | null;
 }
 
 export type AgentContextSource = NonNullable<
@@ -336,6 +369,20 @@ export interface AgentCapabilityPreview {
     entries: EffectiveCapabilityEntry[];
     conflicts: string[];
   };
+  /** The Agent's sub-agents as a run gets them; null without settings. */
+  subagents?: {
+    maxConcurrent: number | null;
+    /** null when Claude Code or the Workspace's environment decides. */
+    defaultModel: string | null;
+    /** null without a connection. */
+    defaultModelSource: 'agent' | 'connection' | 'turn' | 'claude_code' | null;
+    definitions: Array<{
+      name: string;
+      tools: string[] | null;
+      model: string | null;
+      effort: SubagentEffortLevel | null;
+    }>;
+  } | null;
   notes: string[];
 }
 

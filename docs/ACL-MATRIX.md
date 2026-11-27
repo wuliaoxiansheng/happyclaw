@@ -42,6 +42,9 @@
 | `/api/auth/status`                   | GET  | 无                     |
 | `/api/auth/setup`                    | POST | 仅用户表为空           |
 | `/api/auth/login`                    | POST | 登录限流               |
+| `/api/auth/login/2fa`                | POST | 有效 challenge、限流   |
+| `/api/auth/passkey/login/options`    | POST | 页面来源可用           |
+| `/api/auth/passkey/login`            | POST | 有效 challenge、签名   |
 | `/api/auth/register/status`          | GET  | 无                     |
 | `/api/auth/register`                 | POST | 注册策略、邀请码、限流 |
 | `/api/auth/avatars/:filename`        | GET  | 仅允许受管头像路径     |
@@ -61,18 +64,20 @@ token（Runner/查询退出即吊销），并拒绝带 `Forwarded`、`X-Forwarde
 
 以下资源以登录用户 ID 为作用域，不接受客户端指定其他 owner：
 
-| 路由族                                              | 权限                                          |
-| --------------------------------------------------- | --------------------------------------------- |
-| `/api/auth/me`、profile、password、sessions、avatar | Login，仅本人                                 |
-| `/api/agent-profiles/*`                             | Login，仅本人 Agent                           |
-| `/api/channel-accounts/*`                           | Login，仅本人渠道账号                         |
-| `/api/skills/*`                                     | Login，仅本人用户 Skills                      |
-| 用户级 `/api/mcp-servers/*`                         | Login，仅本人配置                             |
-| Workspace Memory v2                                 | Login + Workspace owner ACL，见 4.5           |
-| HappyClaw Owner Profile                             | Home actual owner + runtime exact-turn gate   |
-| `/api/usage/*`                                      | Login；普通用户只见本人，管理视图再按角色过滤 |
-| `/api/billing/my/*`                                 | Login，仅本人                                 |
-| `/api/push/*`                                       | Login，仅本人订阅；访客 403                   |
+| 路由族                                              | 权限                                                                              |
+| --------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `/api/auth/me`、profile、password、sessions、avatar | Login，仅本人                                                                     |
+| `/api/auth/2fa/*`                                   | Login，仅本人；访客 403；开启、关闭需当前密码                                     |
+| `/api/auth/passkeys*`                               | Login，仅本人；访客 403；添加需当前密码（开了二次验证还要验证码），删除需当前密码 |
+| `/api/agent-profiles/*`                             | Login，仅本人 Agent                                                               |
+| `/api/channel-accounts/*`                           | Login，仅本人渠道账号                                                             |
+| `/api/skills/*`                                     | Login，仅本人用户 Skills                                                          |
+| 用户级 `/api/mcp-servers/*`                         | Login，仅本人配置                                                                 |
+| Workspace Memory v2                                 | Login + Workspace owner ACL，见 4.5                                               |
+| HappyClaw Owner Profile                             | Home actual owner + runtime exact-turn gate                                       |
+| `/api/usage/*`                                      | Login；普通用户只见本人，管理视图再按角色过滤                                     |
+| `/api/billing/my/*`                                 | Login，仅本人                                                                     |
+| `/api/push/*`                                       | Login，仅本人订阅；访客 403                                                       |
 
 产品级 Agent 删除前必须先迁移其工作区（`migrate-and-delete` 一次性迁移并归档，
 目标也必须是本人的 active Agent）。复制、导入不授予宿主机资源：非 admin 得到的
@@ -97,7 +102,9 @@ Agent 不含宿主机上下文与宿主机 Skills。渠道账号删除、登出�
 - 列表中的工作区投影
 - 读取消息与文件，以及回合的思考摘要与执行轨迹
   （`GET /api/groups/:jid/turn-traces/:turnId`，主动模式工作区另按下述过程可见性过滤）
-- 查看会话当前使用的模型配置与上下文占用（`GET /api/groups/:jid/context-usage`）
+- 查看会话当前使用的模型配置与上下文占用（`GET /api/groups/:jid/context-usage`），
+  以及还没有会话时可选的模型（`GET /api/groups/:jid/model-options`，Host 工作区另需
+  Host 权限）
 - 发送普通消息
 - 查看 Runtime Session、绑定和项目能力
 - 读取代码改动（`GET /api/groups/:jid/git/status|diff`）和 worktree 可用性
@@ -132,7 +139,8 @@ Host 工作区要求 admin。Office 预览（`files/office-preview/:path`）与�
 - stop、interrupt、reset-session、clear-history
 - 切换会话模型与推理档位（`PUT /api/groups/:jid/model-selection`）；其中高于 `max` 的
   推理档位（目前是 `ultra`）另需 `manage_system_config`
-- 创建、修改、删除 Runtime Session
+- 创建、修改、删除 Runtime Session；新会话带模型选择时按 `model-selection` 的规则校验
+  （Host 工作区另需 Host 权限）
 - 为新会话创建独立 worktree（另需 Host 权限）；删除会话、工作区或 clear-history 时
   移除 worktree、保留分支，有未提交改动须带 `force_worktree(s)=true` 确认
 - 写入工作区 Skills/MCP
@@ -221,10 +229,21 @@ Agent Runtime 的 Workspace Memory MCP 还叠加执行上下文策略：
 | 自动化运行的轮次                            | 允许 | 只能创建/修改/忘记 `proposed` 条目 |
 | Spawn/Task 会话、SDK Task Sub-Agent         | 允许 | 拒绝                               |
 
-owner 输入的判定在宿主：Web 输入的 sender 等于 owner 用户 id；IM 输入的发送者 IM id
-必须等于该工作区注册中由宿主记录的 owner（claim source 为 `configured`、
-`trusted_direct` 或 `auto_feishu`）。写入一律要求 Runner 的 HMAC 写能力；proposed
-只有 owner 在 Web 确认后才生效。Sub-Agent 的只读限制由 PreToolUse hook 与主进程
+owner 输入的判定在宿主（`src/workspace-owner-identity.ts`）：Web 输入的 sender 等于
+owner 用户 id；IM 输入的来源聊天必须是工作区主人（`created_by`）自己的注册，发送者 IM id
+必须等于主人**登记在 Home 工作区或当前工作区**的聊天注册中由宿主记录的 owner（claim source 为
+`configured`、`trusted_direct` 或 `auto_feishu`）。也就是「发送者是工作区主人自己的可信 IM
+身份」，与聊天绑定到哪个工作区的会话无关：发现和配对把聊天登记在账号的默认工作区（未设置时为
+Home），绑定只改目标会话，所以主人自己的配对私聊绑到非 Home 工作区的会话时，在那里同样是主人。
+账号默认工作区设为 W 时登记在 W 的身份只在 W 算主人，不在 Home 和其他工作区算。比较按
+provider、跨主人的各个渠道账号进行：sender 由平台给出、不可伪造，飞书 open_id、QQ openid 这类
+按应用区分的 id 跨应用不会撞值；企业微信 userid、钉钉 staffId/senderId 只在一个企业或应用内
+唯一，只在同一渠道账号内比较；不同 provider 的相同值不算同一人；其他用户的注册与身份永远不算；群成员按自己的 sender 判定，不因所在的群而成为主人。自动化运行、
+`work_item_input` 等宿主合成的输入永远不算主人亲自发起。`install_skill`、自动化的 owner 轮次、
+`work_delegate` 与 `session_list` 的主人轮次、HappyClaw Owner Profile 用同一判定。
+
+写入一律要求 Runner 的 HMAC 写能力；proposed 只有 owner 在 Web 确认后才生效。
+Sub-Agent 的只读限制由 PreToolUse hook 与主进程
 IPC broker 共同执行，不能由模型参数扩大权限。
 
 ### 4.6 HappyClaw Owner Profile
@@ -299,30 +318,34 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 
 ## 6. 系统和管理权限
 
-| 路由族/操作                                       | 权限                                               |
-| ------------------------------------------------- | -------------------------------------------------- |
-| Provider、系统容量、Host 集成、注册策略、系统外观 | `manage_system_config`                             |
-| Plugin Catalog 手动扫描                           | admin / `manage_system_config` 路径中的 admin 检查 |
-| 系统 MCP 写入                                     | admin                                              |
-| 用户创建、禁用、恢复、角色与权限                  | `manage_users`                                     |
-| 邀请码                                            | `manage_invites`                                   |
-| 审计日志和导出                                    | `view_audit_log`                                   |
-| `/api/billing/admin/*`                            | `manage_billing`                                   |
-| `/api/docker/pull`、运行监控管理                  | `manage_system_config`                             |
-| `/api/status/channel-outbox/*` 人工裁决           | `manage_system_config`                             |
-| 系统外观读写（`GET/PUT /api/config/appearance`）  | `manage_system_config`                             |
-| 品牌资源上传/删除（图标、横幅头像文件写入）       | admin（`adminRoleMiddleware`）                     |
-| 存储源（`/api/config/storage-sources*`）          | admin（`adminRoleMiddleware`）；密码只写不读       |
-| `POST /api/groups/:jid/reset-owner`               | admin break-glass，同时仍验证目标资源              |
+| 路由族/操作                                             | 权限                                                |
+| ------------------------------------------------------- | --------------------------------------------------- |
+| Provider、系统容量、Host 集成、注册策略、系统外观       | `manage_system_config`                              |
+| Plugin Catalog 手动扫描                                 | admin / `manage_system_config` 路径中的 admin 检查  |
+| 系统 MCP 写入                                           | admin                                               |
+| 用户创建、禁用、恢复、角色与权限                        | `manage_users`                                      |
+| 重置他人二次验证 `DELETE /api/admin/users/:id/2fa`      | `manage_users`，不能是自己，admin 只能由 admin 重置 |
+| 撤销他人通行密钥 `DELETE /api/admin/users/:id/passkeys` | `manage_users`，不能是自己，admin 只能由 admin 撤销 |
+| 邀请码                                                  | `manage_invites`                                    |
+| 审计日志和导出                                          | `view_audit_log`                                    |
+| `/api/billing/admin/*`                                  | `manage_billing`                                    |
+| `/api/docker/pull`、运行监控管理                        | `manage_system_config`                              |
+| `/api/status/channel-outbox/*` 人工裁决                 | `manage_system_config`                              |
+| 系统外观读写（`GET/PUT /api/config/appearance`）        | `manage_system_config`                              |
+| 品牌资源上传/删除（图标、横幅头像文件写入）             | admin（`adminRoleMiddleware`）                      |
+| 存储源（`/api/config/storage-sources*`）                | admin（`adminRoleMiddleware`）；密码只写不读        |
+| `POST /api/groups/:jid/reset-owner`                     | admin break-glass，同时仍验证目标资源               |
 
 系统 MCP 默认仅 admin 可用；只有显式设置为 shared 后，普通成员的 Agent 才能进入
 有效能力清单。API 不回传 Secret 明文。
 
 模型连接只由 `manage_system_config` 管理，没有个人连接：增改删、凭据、
-`POST /api/config/claude/providers/test`、`POST /api/config/claude/providers/discover-models`
-和 `GET /api/config/claude/providers/:id/impact` 都在该权限下。测试与获取模型列表共用每个
-用户每分钟 10 次的上游请求限额；草稿里的凭据只用于这一次请求，不落盘，上游错误摘录脱敏后
-返回，日志只记上游 origin。普通成员通过会话模型选择和智能体绑定使用已有连接，看不到凭据。
+`POST /api/config/claude/providers/test`、`POST /api/config/claude/providers/discover-models`、
+`POST /api/config/claude/providers/:id/catalog/sync`、`GET /api/config/claude/providers/:id/usage`
+（magpie 连接读 `/v1/magpie/quotas`）和 `GET /api/config/claude/providers/:id/impact` 都在该
+权限下。测试、获取模型列表与需要请求上游的目录同步共用每个用户每分钟 10 次的上游请求限额；
+草稿里的凭据只用于这一次请求，不落盘，上游错误摘录脱敏后返回，日志只记上游 origin。普通成员通过会话模型选择和智能体绑定使用已有连接，看不到凭据。
+仍被智能体绑定或被任何自动化（含暂停、已完成的）选为模型的连接不能删除，要先改掉这些引用。
 
 ## 7. WebSocket
 
@@ -359,6 +382,10 @@ admin。admin 没有跨 owner bypass，不存在与无权限都返回 404。
 Owner Claim：
 
 - 可信的 1:1 私聊可以从第一条持久化人类消息学习 owner。
+- 配对（`/pair`）或绑定后学习到的私聊发送者在机器人里等同主人本人：IM 命令可以 `/list`
+  主人的全部工作区，`/bind` 到其中任意一个（包括宿主机工作区）。配对登记在 Home，所以配对私聊
+  的发送者在主人任意工作区里都按主人轮次判定（见 4.5）。配对页和渠道引导提示只给主人自己的
+  账号配对。
 - 未认领群聊不会让“第一个发命令的人”自动成为 owner。
 - 群聊用 `/owner_mention` 显式认领。
 - `/release_owner` 清除 owner 与 allowlist，并把 legacy `owner_mentioned` 降级。
@@ -376,6 +403,7 @@ Owner Claim：
 | `/recall`、`/rc`                               | 私聊只读；群聊仅 IM Owner；带节流；只读取本条消息路由到的 Session             |
 | `/allowlist`                                   | 只读                                                                          |
 | `/clear`、`/fresh`、`/bind`、`/unbind`、`/new` | IM Owner                                                                      |
+| `/model`（含不带参数的查看）                   | IM Owner；列出并按工作区主人的权限校验 owner 的连接与模型                     |
 | `/sw`、`/spawn`                                | IM Owner                                                                      |
 | `/release_owner`                               | IM Owner                                                                      |
 | `/owner_mention`                               | 未认领群的 bootstrap，不可被 Owner Gate 锁死                                  |
@@ -384,6 +412,10 @@ Owner Claim：
 | `/steer <消息>`、`/break`（全部 IM 渠道）      | 群聊必须有渠道结构证明的真实 @Bot，并通过当前 audience/激活策略；不要求 owner |
 | 飞书 `/clear`、`/fresh [备注]`（运行时控制）   | 群聊必须结构化真实 @Bot 且为 IM Owner（与斜杠 `/clear`、`/fresh` 同一边界）   |
 | MCP `fresh_window`                             | 当前会话 Agent 可调用；不走斜杠 owner gate                                    |
+
+私聊里 `/list`、`/recall` 不受限、私聊发送者可以通过 owner-required 命令，是因为配对或绑定后
+私聊的对方就是主人本人；把别人的私聊配对或绑定进来，等于把这些权限（包括 `/bind` 到宿主机
+工作区）交给对方。
 
 飞书群聊中由 `handleCommand()` 处理的通用斜杠命令同样必须结构化真实 @Bot，并通过 audience
 检查；它们不受激活闸门（`activation_mode`、`when_mentioned`、`disabled`）约束，
@@ -395,7 +427,7 @@ Owner Claim：
 未知时按群聊处理（fail closed）。私聊中的 owner-required 命令在 owner 未知时认领
 发送者；群聊永不自动认领。运行时控制在群聊路由失败时回复目标不存在，只有私聊才由
 绑定解析目标，绝不回退到工作区的其他会话；未绑定的聊天没有目标，`/clear`、`/fresh`、
-`/recall` 回复「本聊天未绑定会话。」且不做任何操作。`/recall` 在话题群中只读取当前话题的
+`/recall`、`/model` 回复「本聊天未绑定会话。」且不做任何操作。`/recall` 在话题群中只读取当前话题的
 Session，缺少话题元数据时拒绝，不回退到工作区的其他会话。
 
 不同 Provider 的原生 sender ID namespace 不得混用。例如 QQ C2C 与 Group 使用不同
@@ -417,6 +449,9 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
 自动化：
 
 - 每次运行都是真实会话里的一轮：绑定已有会话（默认当前会话）、每次新建或持续会话。
+- 自动化的模型（每次新建、持续会话的 Agent 自动化）只能在 Web 设置，按创建者当前的权限校验
+  （已停用的创建者没有任何权限），与会话选择同一套规则；只写入自动化自己建的会话，不会改动
+  用户已有会话的选择；访客看不到它，Agent 工具不能设置或修改它。
 - 脚本和前置检查仅允许 admin 的 Host Workspace。
 - `adminHostOnlyMode` 仅允许 admin 配置；开启后 active admin 拥有的 Workspace
   强制使用 Host，所有 Container 写入入口都会拒绝。member 始终保留 Container 隔离。
@@ -479,7 +514,7 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   `Guest accounts are read-only`，新路由默认拒绝。每次访客请求都重新读取 owner
   状态，owner 被禁用/删除或 `allowMemberGuests` 关闭（member owner）后立即 403，
   登录也失败；owner 被禁用/删除时同时注销其访客的会话。
-- 放行清单：Public 登录相关接口、`GET /api/auth/me`、`POST /api/auth/logout`、
+- 放行清单：Public 登录相关接口（含 `POST /api/auth/login/2fa`、`POST /api/auth/passkey/login[/options]`）、`GET /api/auth/me`、`POST /api/auth/logout`、
   `PUT /api/auth/password`、`GET/DELETE /api/auth/sessions[/:id]`；
   `GET /api/groups`、`GET /api/groups/:jid/{messages,agents,sessions}`、消息附件原图、
   `GET /api/groups/:jid/turn-traces/:turnId`、`GET /api/follow-ups`、
@@ -488,7 +523,7 @@ Agent MCP 调用没有 Cookie，但必须携带由主进程创建的运行上下
   `GET /api/automations[/:id[/runs]]`。放行的处理器仍按 `canViewGroup` 判断，
   未授权返回 404。
 - 有意不放行的读取：`/api/groups/:jid/git/*`（diff 可能包含被隐藏的点文件）、
-  `model-selection`（owner 的模型连接）、
+  `model-selection` 与 `model-options`（owner 的模型连接）、
   `context-usage`（token 用量，只服务于输入框）、`env`、`mcp`、`im-groups`、
   `delete-impact`、工作区的渠道与运行会话挂载、`/api/automations/for-session`、
   `/api/status*`、用量与计费。
